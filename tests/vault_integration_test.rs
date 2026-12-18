@@ -539,6 +539,42 @@ mod vault_integration_tests {
     }
 
     #[test]
+    fn test_token_scope_survives_envelope_changes_and_accepts_old_scope() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let mut vault = Vault::load(false, None).unwrap();
+        let keys = vault.unlock(true).unwrap();
+        let token = vault
+            .create_token(
+                &keys.signing_key,
+                &keys.master_dek,
+                None,
+                None,
+                "ci-agent",
+                Some(3600),
+                None,
+                None,
+            )
+            .unwrap();
+        let current_scope = TokenManager::verify_and_extract(&token, &vault.public_key)
+            .unwrap()
+            .scope;
+        let envelope_bound_scope = format!(
+            "{}_group_7:project_tag_4:base",
+            vault.master_scope()
+        );
+
+        vault.envelope.push_str("changed");
+        assert!(vault.token_scope_matches(None, BASE_TAG, &current_scope).unwrap());
+        assert!(vault
+            .token_scope_matches(None, BASE_TAG, &envelope_bound_scope)
+            .unwrap());
+        assert!(!vault
+            .token_scope_matches(None, "staging", &current_scope)
+            .unwrap());
+    }
+
+    #[test]
     fn test_partial_tag_inheritance_resolution() {
         let env = TestEnv::new(".envseal");
         Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();

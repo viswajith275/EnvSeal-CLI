@@ -96,7 +96,7 @@ pub fn resolve_environment(
         let payload = TokenManager::verify_and_extract(token_str, &vault.public_key)?;
         let active_tag = tag.unwrap_or(BASE_TAG);
         let expected_scope = vault.tag_scope(group, active_tag)?;
-        if payload.scope != expected_scope {
+        if !vault.token_scope_matches(group, active_tag, &payload.scope)? {
             anyhow::bail!(
                 "Token scope mismatch: token is scoped for '{}', but active scope is '{}'",
                 payload.scope,

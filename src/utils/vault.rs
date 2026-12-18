@@ -397,6 +397,10 @@ impl Vault {
 
     /// v6 legacy socpes
     pub fn legacy_master_scope(&self) -> String {
+        self.vault_identity_scope()
+    }
+
+    pub fn vault_identity_scope(&self) -> String {
         let mut hasher = Sha256::new();
         hasher.update(&self.public_key);
         format!("master_{}", hex::encode(hasher.finalize()))
@@ -406,12 +410,28 @@ impl Vault {
         let group_name = self.resolve_group_name(group)?;
         Ok(format!(
             "{}_group_{}:{}_tag_{}:{}",
-            self.master_scope(),
+            self.vault_identity_scope(),
             group_name.len(),
             group_name,
             tag.len(),
             tag
         ))
+    }
+
+    pub fn token_scope_matches(&self, group: Option<&str>, tag: &str, scope: &str) -> Result<bool> {
+        let expected = self.tag_scope(group, tag)?;
+        if scope == expected {
+            return Ok(true);
+        }
+
+        let suffix = expected.split_once("_group_").unwrap().1;
+        let Some((master, token_suffix)) = scope.split_once("_group_") else {
+            return Ok(false);
+        };
+        Ok(token_suffix == suffix
+            && master.strip_prefix("master_").is_some_and(|hash| {
+                hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }))
     }
 
     fn find_local_seal(env_name: &str) -> Option<PathBuf> {
