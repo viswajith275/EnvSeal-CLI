@@ -65,6 +65,8 @@ impl FileTestHarness {
         cmd.current_dir(&self.local_dir);
         cmd.env_remove("ENVSEAL_TEST_PATH");
         cmd.env_remove("ENVSEAL_TOKEN");
+        cmd.env_remove("VISUAL");
+        cmd.env_remove("EDITOR");
         cmd.env("ENVSEAL_IDENTITY", &self.identity_sec);
         cmd.env("XDG_CONFIG_HOME", &self.config_dir);
         cmd.env("HOME", &self.config_dir);
@@ -912,6 +914,7 @@ fn spawn_envseal_raw(
         .env_remove("ENVSEAL_TEST_PATH")
         .env_remove("ENVSEAL_TOKEN")
         .env_remove("VISUAL")
+        .env_remove("EDITOR")
         .env("ENVSEAL_IDENTITY", &harness.identity_sec)
         .env("XDG_CONFIG_HOME", &harness.config_dir)
         .env("HOME", &harness.config_dir)

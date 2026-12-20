@@ -3,7 +3,9 @@ use assert_cmd::Command;
 use envseal::utils::crypto;
 use envseal::utils::envelope;
 use envseal::utils::token::TokenManager;
-use envseal::utils::vault::{Entry, Group, Vault, VaultKeys, BASE_TAG};
+use envseal::utils::vault::{
+    Entry, Group, Vault, VaultKeys, BASE_TAG, MAX_SECRET_FILE_SIZE, MAX_VAULT_SIZE,
+};
 use predicates::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -1607,4 +1609,109 @@ fn test_cli_token_reads_reject_tampered_vault_metadata() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("SEAL TAMPERED"));
+}
+
+#[test]
+fn test_cli_merge_rejects_env_var_collision_between_text_and_file_secret() {
+    let temp = tempdir().expect("Failed to create tempdir");
+    let temp_path = temp.path();
+    let base_path = temp_path.join("base.envseal");
+    let ours_path = temp_path.join("ours.envseal");
+    let theirs_path = temp_path.join("theirs.envseal");
+
+    create_fixture_vault(&base_path, None, &[("COMMON", "initial")]);
+    let base_vault = Vault::load_from_file(&base_path).unwrap();
+    let base_keys = base_vault.unlock(true).unwrap();
+
+    let mut ours_vault = base_vault.clone();
+    ours_vault.file_path = Some(ours_path.clone());
+    ours_vault
+        .set_entry(&base_keys, None, None, "API_URL", "https://ours.example")
+        .unwrap();
+    ours_vault.save().unwrap();
+
+    let cert_path = temp_path.join("cert.pem");
+    fs::write(&cert_path, b"certificate-bytes").unwrap();
+    let mut theirs_vault = base_vault.clone();
+    theirs_vault.file_path = Some(theirs_path.clone());
+    theirs_vault
+        .set_file_entry(&base_keys, None, None, "CERT", "API_URL", &cert_path)
+        .unwrap();
+    theirs_vault.save().unwrap();
+
+    envseal_cmd(temp_path)
+        .args([
+            "merge",
+            "--base",
+            base_path.to_str().unwrap(),
+            "--ours",
+            ours_path.to_str().unwrap(),
+            "--theirs",
+            theirs_path.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Collision"));
+
+    let untouched = Vault::load_from_file(&ours_path).unwrap();
+    untouched.verify_integrity().unwrap();
+    let keys = untouched.unlock(true).unwrap();
+    assert_eq!(
+        untouched
+            .get_entry(&keys.master_dek, None, None, "API_URL")
+            .unwrap()
+            .as_str(),
+        "https://ours.example"
+    );
+    assert!(!untouched
+        .entries
+        .get("project")
+        .unwrap()
+        .base
+        .contains_key("CERT"));
+}
+
+#[test]
+fn test_cli_import_rejects_oversized_file() {
+    let temp = tempdir().expect("Failed to create tempdir");
+    let temp_path = temp.path();
+    let vault_file = temp_path.join(".envseal");
+    create_fixture_vault(&vault_file, None, &[]);
+
+    let big_file = temp_path.join("huge.env");
+    let file = fs::File::create(&big_file).unwrap();
+    file.set_len(MAX_SECRET_FILE_SIZE + 1).unwrap();
+
+    envseal_cmd(temp_path)
+        .arg("import")
+        .arg(&big_file)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("maximum supported size"));
+}
+
+#[test]
+fn test_cli_merge_rejects_oversized_vault_file() {
+    let temp = tempdir().expect("Failed to create tempdir");
+    let temp_path = temp.path();
+    let base_path = temp_path.join("base.envseal");
+    let ours_path = temp_path.join("ours.envseal");
+    let theirs_path = temp_path.join("theirs.envseal");
+
+    let file = fs::File::create(&base_path).unwrap();
+    file.set_len(MAX_VAULT_SIZE + 1).unwrap();
+
+    envseal_cmd(temp_path)
+        .args([
+            "merge",
+            "--base",
+            base_path.to_str().unwrap(),
+            "--ours",
+            ours_path.to_str().unwrap(),
+            "--theirs",
+            theirs_path.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("maximum supported size"));
 }

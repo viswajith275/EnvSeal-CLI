@@ -11,8 +11,8 @@ pub fn cmd_rotate(global: bool, pref: Option<&str>, allow_env: bool) -> Result<(
     vault.rotate_dek(&master_keys)?;
     vault.save()?;
 
-    let _ = SessionManager::clear_session(&old_scope);
-    let _ = SessionManager::clear_session(&vault.legacy_master_scope());
+    SessionManager::clear_session_or_warn(&old_scope);
+    SessionManager::clear_session_or_warn(&vault.legacy_master_scope());
     eprintln!("successfully rotated DEK. All previous tokens are now invalid.");
     Ok(())
 }

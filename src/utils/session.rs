@@ -52,6 +52,15 @@ impl SessionManager {
         }
     }
 
+    /// Clears cached keys after a vault change has already been saved, so warn instead of failing.
+    pub fn clear_session_or_warn(scope: &str) {
+        if let Err(err) = Self::clear_session(scope) {
+            eprintln!(
+                "[envseal] warning: could not clear cached session keys for scope '{scope}': {err}. Cached keys may remain until they expire."
+            );
+        }
+    }
+
     /// Retrieves the keys if it hasn't expired
     pub fn get_active_keys(scope: &str) -> Result<Option<CachedKeys>> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();

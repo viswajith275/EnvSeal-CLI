@@ -1,10 +1,12 @@
 use crate::cli::MergeStrategy;
-use crate::utils::vault::{DecryptedValue, Entry, Vault, BASE_TAG, LOCAL_GROUP_NAME};
-use crate::utils::{crypto, unlock};
+use crate::utils::vault::{
+    DecryptedValue, Entry, Vault, BASE_TAG, LOCAL_GROUP_NAME, MAX_VAULT_SIZE,
+};
+use crate::utils::{crypto, read_bytes_limited, unlock};
 use anyhow::{anyhow, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn parse_strategy_string(val: &str) -> Option<MergeStrategy> {
@@ -69,6 +71,11 @@ enum GroupAction {
     Merge,
 }
 
+fn read_vault_file(path: &Path) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    read_bytes_limited(file, MAX_VAULT_SIZE, "Vault file")
+}
+
 pub fn cmd_merge(
     base_path: &PathBuf,
     ours_path: &PathBuf,
@@ -79,15 +86,15 @@ pub fn cmd_merge(
 
     let strategy = &resolve_strategy(cli_strategy);
 
-    let base_bytes = fs::read(base_path)
+    let base_bytes = read_vault_file(base_path)
         .with_context(|| format!("Failed to read ancestor vault: {}", base_path.display()))?;
-    let ours_bytes = fs::read(ours_path).with_context(|| {
+    let ours_bytes = read_vault_file(ours_path).with_context(|| {
         format!(
             "Failed to read current branch vault: {}",
             ours_path.display()
         )
     })?;
-    let theirs_bytes = fs::read(theirs_path).with_context(|| {
+    let theirs_bytes = read_vault_file(theirs_path).with_context(|| {
         format!(
             "Failed to read incoming branch vault: {}",
             theirs_path.display()
@@ -384,6 +391,7 @@ pub fn cmd_merge(
             || (is_local && group_name == LOCAL_GROUP_NAME)
     });
 
+    result_vault.validate_bindings()?;
     result_vault.seal_integrity(&result_keys.signing_key)?;
     result_vault.save()?;
 

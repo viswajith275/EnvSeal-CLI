@@ -69,6 +69,20 @@ pub fn get_or_create_default_recipient() -> Result<String> {
     Ok(pubkey)
 }
 
+/// Loads identities from each file independently so one malformed or unsupported key file cannot hide valid identities from the other files.
+pub fn read_identity_files(files: &[String]) -> Vec<Box<dyn age::Identity>> {
+    let mut identities: Vec<Box<dyn age::Identity>> = Vec::new();
+    let mut stdin_guard = age::cli_common::StdinGuard::new(false);
+    for file in files {
+        if let Ok(discovered) =
+            age::cli_common::read_identities(vec![file.clone()], None, &mut stdin_guard)
+        {
+            identities.extend(discovered);
+        }
+    }
+    identities
+}
+
 pub fn discover_default_identities(allow_env: bool) -> Vec<Box<dyn age::Identity>> {
     let mut identities: Vec<Box<dyn age::Identity>> = Vec::new();
     let mut files = Vec::new();
@@ -102,10 +116,7 @@ pub fn discover_default_identities(allow_env: bool) -> Vec<Box<dyn age::Identity
     }
 
     if !files.is_empty() {
-        let mut stdin_guard = age::cli_common::StdinGuard::new(false);
-        if let Ok(discovered) = age::cli_common::read_identities(files, None, &mut stdin_guard) {
-            identities.extend(discovered);
-        }
+        identities.extend(read_identity_files(&files));
     }
 
     identities

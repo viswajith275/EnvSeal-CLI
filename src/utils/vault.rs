@@ -236,6 +236,48 @@ pub struct SecretInfo {
     pub env_name: Option<String>,
 }
 
+fn validate_scope_bindings(
+    group_name: &str,
+    tag_name: &str,
+    base: &BTreeMap<String, Entry>,
+    tag_entries: Option<&BTreeMap<String, Entry>>,
+) -> Result<()> {
+    let mut effective: BTreeMap<&String, &Entry> = base.iter().collect();
+    if let Some(tag_entries) = tag_entries {
+        for (name, entry) in tag_entries {
+            if let Some(base_entry) = base.get(name) {
+                if base_entry.file_env.is_some() != entry.file_env.is_some() {
+                    anyhow::bail!(
+                        "Collision: '{name}' changes between text and file secret in group '{group_name}' tag '{tag_name}'"
+                    );
+                }
+            }
+            effective.insert(name, entry);
+        }
+    }
+
+    let mut bindings: BTreeMap<&str, &str> = BTreeMap::new();
+    for (name, entry) in effective {
+        let env_name = match &entry.file_env {
+            Some(env_name) => {
+                if !super::is_valid_env_key(env_name) {
+                    anyhow::bail!(
+                        "Invalid environment variable name '{env_name}' for file secret '{name}' in group '{group_name}' tag '{tag_name}'"
+                    );
+                }
+                env_name.as_str()
+            }
+            None => name.as_str(),
+        };
+        if let Some(other) = bindings.insert(env_name, name.as_str()) {
+            anyhow::bail!(
+                "Collision: environment variable '{env_name}' is bound by both '{other}' and '{name}' in group '{group_name}' tag '{tag_name}'"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Entry {
     pub fn decrypt(&self, entry_key: &[u8; crypto::KEY_LEN]) -> Result<DecryptedValue> {
         let pt_bytes = Zeroizing::new(crypto::decrypt(entry_key, &self.nonce, &self.ciphertext)?);
@@ -689,6 +731,22 @@ impl Vault {
         group_entry.link = cur_dir.clone();
         self.link_index.insert(cur_dir, group.to_string());
         self.seal_integrity(signing_key)?;
+        Ok(())
+    }
+
+    /// Validate environment-variable bindings in every group and tag scope.
+    pub fn validate_bindings(&self) -> Result<()> {
+        for (group_name, group) in &self.entries {
+            validate_scope_bindings(group_name, BASE_TAG, &group.base, None)?;
+            for (tag_name, tag) in &group.tags {
+                validate_scope_bindings(
+                    group_name,
+                    tag_name,
+                    &group.base,
+                    Some(&tag.entries),
+                )?;
+            }
+        }
         Ok(())
     }
 

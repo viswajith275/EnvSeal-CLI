@@ -3,11 +3,24 @@ use crate::utils::vault::DecryptedValue;
 use super::token::TokenManager;
 use super::unlock;
 use super::vault::{Vault, BASE_TAG};
+use crate::utils::read_string_limited;
 use anyhow::{anyhow, Result};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
+
+const MAX_TOKEN_INPUT_SIZE: u64 = 16 * 1024;
+
+fn load_token_file(path: &str) -> Result<String> {
+    let file = fs::File::open(path)?;
+    let content = read_string_limited(
+        file,
+        MAX_TOKEN_INPUT_SIZE,
+        &format!("Token file '{path}'"),
+    )?;
+    Ok(content.trim().to_string())
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct OverrideVals<'a> {
@@ -28,13 +41,11 @@ pub fn load_token(cli_token: Option<&str>) -> Result<Option<String>> {
     if let Some(target) = cli_token {
         let trimmed = target.trim();
         if trimmed == "-" {
-            let mut buf = String::new();
-            io::stdin().take(16 * 1024).read_to_string(&mut buf)?;
+            let buf = read_string_limited(io::stdin(), MAX_TOKEN_INPUT_SIZE, "Token input")?;
             return Ok(Some(buf.trim().to_string()));
         }
         if Path::new(trimmed).exists() {
-            let content = fs::read_to_string(trimmed)?;
-            return Ok(Some(content.trim().to_string()));
+            return Ok(Some(load_token_file(trimmed)?));
         }
         return Ok(Some(trimmed.to_string()));
     }
@@ -43,8 +54,7 @@ pub fn load_token(cli_token: Option<&str>) -> Result<Option<String>> {
         let trimmed = env_tok.trim();
         if !trimmed.is_empty() {
             if Path::new(trimmed).exists() {
-                let content = fs::read_to_string(trimmed)?;
-                return Ok(Some(content.trim().to_string()));
+                return Ok(Some(load_token_file(trimmed)?));
             }
             return Ok(Some(trimmed.to_string()));
         }

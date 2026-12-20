@@ -7,9 +7,10 @@ pub mod token;
 pub mod unlock;
 pub mod vault;
 
+use anyhow::{bail, Result};
 use std::borrow::Cow;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
@@ -37,6 +38,33 @@ pub fn wait_for_child(child: &mut Child) -> std::io::Result<ExitStatus> {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+fn format_size_limit(limit: u64) -> String {
+    if limit % (1024 * 1024) == 0 {
+        format!("{} MB", limit / (1024 * 1024))
+    } else if limit % 1024 == 0 {
+        format!("{} KB", limit / 1024)
+    } else {
+        format!("{limit} bytes")
+    }
+}
+
+pub fn read_bytes_limited<R: Read>(reader: R, limit: u64, label: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        bail!(
+            "{label} exceeds the maximum supported size of {}",
+            format_size_limit(limit)
+        );
+    }
+    Ok(buf)
+}
+
+pub fn read_string_limited<R: Read>(reader: R, limit: u64, label: &str) -> Result<String> {
+    let bytes = read_bytes_limited(reader, limit, label)?;
+    Ok(String::from_utf8(bytes)?)
 }
 
 pub struct ShredOnDrop(pub NamedTempFile);

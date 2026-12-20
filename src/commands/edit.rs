@@ -1,13 +1,13 @@
 use crate::utils::format_env_value;
 use crate::utils::parse_env_lines;
 use crate::utils::{
-    crypto, install_interrupt_handler, unlock, vault::Entry, vault::Vault, vault::BASE_TAG,
-    wait_for_child, ShredOnDrop,
+    crypto, install_interrupt_handler, read_string_limited, unlock, vault::Entry, vault::Vault,
+    vault::BASE_TAG, vault::MAX_VAULT_SIZE, wait_for_child, ShredOnDrop,
 };
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use tempfile::NamedTempFile;
@@ -148,8 +148,9 @@ pub fn cmd_edit(
         anyhow::bail!("Editor exited with error status: {status}!!");
     }
 
-    let mut updated_content = String::new();
-    File::open(temp.0.path())?.read_to_string(&mut updated_content)?;
+    let file = File::open(temp.0.path())?;
+    let updated_content =
+        read_string_limited(file, MAX_VAULT_SIZE, "Edited vault content")?;
     drop(temp);
 
     if updated_content == initial_content {

@@ -1,4 +1,4 @@
-use crate::utils::{envelope, vault::Vault};
+use crate::utils::{envelope, session::SessionManager, vault::Vault};
 use anyhow::Context;
 use anyhow::{anyhow, Result};
 use regex::Regex;
@@ -103,8 +103,8 @@ pub fn cmd_add(target: &str, global: bool, pref: Option<&str>, allow_env: bool) 
     vault.seal_integrity(&keys.signing_key)?;
     vault.save()?;
 
-    let _ = crate::utils::session::SessionManager::clear_session(&old_scope);
-    let _ = crate::utils::session::SessionManager::clear_session(&vault.legacy_master_scope()); // removing legacy scope
+    SessionManager::clear_session_or_warn(&old_scope);
+    SessionManager::clear_session_or_warn(&vault.legacy_master_scope()); // removing legacy scope
 
     eprintln!("added {added} recipient(s). Vault re-encrypted.");
     Ok(())
@@ -169,8 +169,8 @@ pub fn cmd_remove(target: &str, global: bool, pref: Option<&str>, allow_env: boo
     vault.envelope = envelope::wrap_envelope(&payload, &vault.recipients)?;
     vault.seal_integrity(&keys.signing_key)?;
     vault.save()?;
-    let _ = crate::utils::session::SessionManager::clear_session(&old_scope);
-    let _ = crate::utils::session::SessionManager::clear_session(&vault.legacy_master_scope());
+    SessionManager::clear_session_or_warn(&old_scope);
+    SessionManager::clear_session_or_warn(&vault.legacy_master_scope());
 
     eprintln!("Removed recipient '{removed}'. Vault re-encrypted.");
     Ok(())

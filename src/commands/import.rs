@@ -1,8 +1,9 @@
 use crate::utils::parse_env_lines;
-use crate::utils::{unlock, vault::Vault};
+use crate::utils::vault::{Vault, MAX_SECRET_FILE_SIZE};
+use crate::utils::{read_string_limited, unlock};
 use anyhow::{Context, Result};
-use std::fs;
-use std::io::{stdin, Read};
+use std::fs::File;
+use std::io::stdin;
 
 pub fn cmd_import(
     group: Option<&str>,
@@ -13,12 +14,15 @@ pub fn cmd_import(
     allow_env: bool,
 ) -> Result<()> {
     let raw = if file_path == "-" {
-        let mut buf = String::new();
-        stdin().read_to_string(&mut buf)?;
-        buf
+        read_string_limited(stdin(), MAX_SECRET_FILE_SIZE, "Import input")?
     } else {
-        fs::read_to_string(file_path)
-            .with_context(|| format!("Failed to read import file '{}'", file_path))?
+        let file = File::open(file_path)
+            .with_context(|| format!("Failed to read import file '{}'", file_path))?;
+        read_string_limited(
+            file,
+            MAX_SECRET_FILE_SIZE,
+            &format!("Import file '{file_path}'"),
+        )?
     };
     let mut vault = Vault::load(global, pref)?;
     let master_keys = unlock::sudo_unlock(&vault, Some("import"), allow_env)?;

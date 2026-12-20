@@ -948,4 +948,21 @@ export EXPORTED_VAR='exported value'
         vault.recipients.push("age1tamperedmetadata".to_string());
         assert!(vault.decrypt_from_token(None, None, &payload).is_err());
     }
+
+    #[test]
+    fn test_load_token_rejects_oversized_file() {
+        let temp = tempdir().unwrap();
+        let token_path = temp.path().join("oversized.token");
+        fs::write(&token_path, vec![b'a'; 16 * 1024 + 1]).unwrap();
+
+        let err = resolve::load_token(Some(token_path.to_str().unwrap())).unwrap_err();
+        assert!(err.to_string().contains("maximum supported size"));
+    }
+
+    #[test]
+    fn test_limited_read_rejects_oversized_input() {
+        let mut input = std::io::Cursor::new(vec![b'a'; 17]);
+        let err = envseal::utils::read_string_limited(&mut input, 16, "Test input").unwrap_err();
+        assert!(err.to_string().contains("maximum supported size"));
+    }
 }

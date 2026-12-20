@@ -165,22 +165,22 @@ detect_platform() {
 verify_checksum() {
     local target_file="$1" sidecar_url="$2"
     if [[ "$SKIP_VERIFY" == true ]]; then
+        log_warn "Skipping checksum verification (--no-verify)."
         return 0
     fi
 
     log_info "Verifying SHA-256 checksum..."
     local sidecar_content
-    sidecar_content="$(http_get "$sidecar_url" 2>/dev/null || true)"
-    if [[ -z "$sidecar_content" ]]; then
-        log_warn "Checksum sidecar not found. Skipping verification."
-        return 0
+    if ! sidecar_content="$(http_get "$sidecar_url" 2>/dev/null)" || [[ -z "$sidecar_content" ]]; then
+        log_error "Failed to fetch checksum sidecar from ${sidecar_url}. Refusing to install without verification (use --no-verify to skip)."
+        exit 1
     fi
 
     local expected actual
     expected="$(echo "$sidecar_content" | awk '{print tolower($1); exit}')"
     if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
-        log_warn "Malformed checksum file. Skipping verification."
-        return 0
+        log_error "Malformed checksum sidecar from ${sidecar_url}. Refusing to install without verification (use --no-verify to skip)."
+        exit 1
     fi
 
     if has_cmd sha256sum; then
@@ -188,8 +188,8 @@ verify_checksum() {
     elif has_cmd shasum; then
         actual="$(shasum -a 256 "$target_file" | awk '{print tolower($1)}')"
     else
-        log_warn "No sha256sum/shasum utility found. Skipping verification."
-        return 0
+        log_error "No sha256sum/shasum utility found. Refusing to install without verification (use --no-verify to skip)."
+        exit 1
     fi
 
     if [[ "$expected" != "$actual" ]]; then
