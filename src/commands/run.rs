@@ -1,6 +1,8 @@
 use crate::cli::OverrideArgs;
 use crate::utils::vault::DecryptedValue;
-use crate::utils::{git, resolve, vault::Vault, ShredOnDrop};
+use crate::utils::{
+    git, install_interrupt_handler, resolve, vault::Vault, wait_for_child, ShredOnDrop,
+};
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::process::Command;
@@ -51,6 +53,7 @@ pub fn cmd_run(
 
     child.args(&command[1..]);
 
+    install_interrupt_handler();
     let mut active_temp_files = Vec::new();
 
     for (key, dec_val) in env_vars {
@@ -100,8 +103,10 @@ pub fn cmd_run(
         }
     }
 
-    let status = child
-        .status()
+    let mut child = child
+        .spawn()
+        .with_context(|| format!("Failed to execute command '{}'", command[0]))?;
+    let status = wait_for_child(&mut child)
         .with_context(|| format!("Failed to execute command '{}'", command[0]))?;
 
     drop(active_temp_files);

@@ -348,6 +348,7 @@ impl Vault {
         tag: Option<&str>,
         token_payload: &TokenPayload,
     ) -> Result<BTreeMap<String, DecryptedValue>> {
+        self.verify_integrity()?;
         let mut decrypted_map = BTreeMap::new();
         let group_name = self.resolve_group_name(group)?;
         let active_tag = tag.unwrap_or(BASE_TAG);

@@ -900,3 +900,160 @@ fn test_file_secret_preserves_extension_and_executable_permissions() {
         );
     }
 }
+
+#[cfg(unix)]
+fn spawn_envseal_raw(
+    harness: &FileTestHarness,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> std::process::Child {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_envseal"));
+    cmd.current_dir(&harness.local_dir)
+        .env_remove("ENVSEAL_TEST_PATH")
+        .env_remove("ENVSEAL_TOKEN")
+        .env_remove("VISUAL")
+        .env("ENVSEAL_IDENTITY", &harness.identity_sec)
+        .env("XDG_CONFIG_HOME", &harness.config_dir)
+        .env("HOME", &harness.config_dir)
+        .env("USERPROFILE", &harness.config_dir)
+        .env("APPDATA", &harness.config_dir)
+        .envs(extra_env.iter().copied())
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd.spawn().expect("failed to spawn envseal")
+}
+
+#[cfg(unix)]
+fn wait_for_path(path: &Path, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    false
+}
+
+#[cfg(unix)]
+fn wait_child_timeout(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_and_edit_remove_temp_files_after_signals() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let harness = FileTestHarness::new();
+    let secret_file = harness.local_dir.join("cert.pem");
+    fs::write(&secret_file, b"secret-certificate-bytes").unwrap();
+    harness
+        .cmd()
+        .args([
+            "set",
+            "CERT",
+            "--file",
+            secret_file.to_str().unwrap(),
+            "--env-var",
+            "CERT_PATH",
+        ])
+        .assert()
+        .success();
+
+    let run_script = harness.local_dir.join("hold_run.sh");
+    fs::write(
+        &run_script,
+        "#!/bin/sh\nprintf '%s' \"$CERT_PATH\" > \"$1\"\nexec sleep 30\n",
+    )
+    .unwrap();
+    fs::set_permissions(&run_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let marker = harness.local_dir.join(format!("run_marker_{signal}.txt"));
+        let _ = fs::remove_file(&marker);
+        let mut child = spawn_envseal_raw(
+            &harness,
+            &[
+                "run",
+                "--",
+                run_script.to_str().unwrap(),
+                marker.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            wait_for_path(&marker, Duration::from_secs(5)),
+            "run child did not start for signal {signal}"
+        );
+        let temp_path = fs::read_to_string(&marker).unwrap();
+        assert!(
+            Path::new(&temp_path).exists(),
+            "decrypted temp file should exist while child is running"
+        );
+        unsafe {
+            assert_eq!(libc::kill(child.id() as libc::pid_t, signal), 0);
+        }
+        let status = wait_child_timeout(&mut child, Duration::from_secs(5))
+            .expect("envseal run did not exit after signal");
+        assert!(!status.success());
+        assert!(
+            !Path::new(&temp_path).exists(),
+            "decrypted temp file leaked after signal {signal}: {temp_path}"
+        );
+    }
+
+    let marker = harness.local_dir.join("edit_marker.txt");
+    let _ = fs::remove_file(&marker);
+
+    let wrapper = harness.local_dir.join("edit_editor_wrapper.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\nexec sleep 30\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = spawn_envseal_raw(
+        &harness,
+        &["edit"],
+        &[("EDITOR", wrapper.to_str().unwrap())],
+    );
+    assert!(
+        wait_for_path(&marker, Duration::from_secs(5)),
+        "edit child did not start"
+    );
+    let temp_path = fs::read_to_string(&marker).unwrap();
+    assert!(
+        Path::new(&temp_path).exists(),
+        "edit temp file should exist while editor is running"
+    );
+    unsafe {
+        assert_eq!(libc::kill(child.id() as libc::pid_t, libc::SIGINT), 0);
+    }
+    let status = wait_child_timeout(&mut child, Duration::from_secs(5))
+        .expect("envseal edit did not exit after signal");
+    assert!(!status.success());
+    assert!(
+        !Path::new(&temp_path).exists(),
+        "edit temp file leaked after signal: {temp_path}"
+    );
+}

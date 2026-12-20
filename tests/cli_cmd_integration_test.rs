@@ -3,7 +3,7 @@ use assert_cmd::Command;
 use envseal::utils::crypto;
 use envseal::utils::envelope;
 use envseal::utils::token::TokenManager;
-use envseal::utils::vault::{Entry, Group, Vault, BASE_TAG};
+use envseal::utils::vault::{Entry, Group, Vault, VaultKeys, BASE_TAG};
 use predicates::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -1203,4 +1203,408 @@ fn test_cli_stdin_oversized_secret_rejected() {
         .stderr(predicate::str::contains(
             "Text exceeds the maximum supported size of 64 KB",
         ));
+}
+
+fn rewrap_vault_envelope(vault: &mut Vault, keys: &VaultKeys) {
+    let mut payload = [0u8; 64];
+    payload[..32].copy_from_slice(&*keys.master_dek);
+    payload[32..].copy_from_slice(keys.signing_key.to_bytes().as_slice());
+    vault.envelope = envelope::wrap_envelope(&payload, &vault.recipients).unwrap();
+    vault.seal_integrity(&keys.signing_key).unwrap();
+}
+
+fn envelope_opens_for(envelope: &str, identity: &age::x25519::Identity) -> bool {
+    let Ok(decryptor) =
+        age::Decryptor::new(age::armor::ArmoredReader::new(envelope.as_bytes()))
+    else {
+        return false;
+    };
+    decryptor
+        .decrypt(std::iter::once(identity as &dyn age::Identity))
+        .is_ok()
+}
+
+#[test]
+fn test_cli_merge_adopts_recipient_revocation() {
+    let temp = tempdir().expect("Failed to create tempdir");
+    let temp_path = temp.path();
+    let base_path = temp_path.join("base.envseal");
+    let ours_path = temp_path.join("ours.envseal");
+    let theirs_path = temp_path.join("theirs.envseal");
+
+    create_fixture_vault(&base_path, None, &[("COMMON", "initial")]);
+    let mut base_vault = Vault::load_from_file(&base_path).unwrap();
+    let base_keys = base_vault.unlock(true).unwrap();
+
+    let revoked_identity = age::x25519::Identity::generate();
+    let revoked_recipient = revoked_identity.to_public().to_string();
+    base_vault.recipients.push(revoked_recipient.clone());
+    rewrap_vault_envelope(&mut base_vault, &base_keys);
+    base_vault.save().unwrap();
+    assert!(envelope_opens_for(&base_vault.envelope, &revoked_identity));
+
+    let mut ours_vault = base_vault.clone();
+    ours_vault.file_path = Some(ours_path.clone());
+    ours_vault
+        .set_entry(&base_keys, None, None, "OURS_KEY", "ours_value")
+        .unwrap();
+    ours_vault.save().unwrap();
+
+    let mut theirs_vault = base_vault.clone();
+    theirs_vault.file_path = Some(theirs_path.clone());
+    theirs_vault
+        .recipients
+        .retain(|recipient| recipient != &revoked_recipient);
+    rewrap_vault_envelope(&mut theirs_vault, &base_keys);
+    theirs_vault
+        .set_entry(&base_keys, None, None, "THEIRS_KEY", "theirs_value")
+        .unwrap();
+    theirs_vault.save().unwrap();
+    assert!(!envelope_opens_for(&theirs_vault.envelope, &revoked_identity));
+
+    envseal_cmd(temp_path)
+        .args([
+            "merge",
+            "--base",
+            base_path.to_str().unwrap(),
+            "--ours",
+            ours_path.to_str().unwrap(),
+            "--theirs",
+            theirs_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let merged = Vault::load_from_file(&ours_path).unwrap();
+    assert_eq!(merged.recipients, theirs_vault.recipients);
+    assert_eq!(merged.envelope, theirs_vault.envelope);
+    assert!(!envelope_opens_for(&merged.envelope, &revoked_identity));
+
+    merged.verify_integrity().unwrap();
+    let merged_keys = merged.unlock(true).unwrap();
+    assert_eq!(
+        merged
+            .get_entry(&merged_keys.master_dek, None, None, "OURS_KEY")
+            .unwrap()
+            .as_str(),
+        "ours_value"
+    );
+    assert_eq!(
+        merged
+            .get_entry(&merged_keys.master_dek, None, None, "THEIRS_KEY")
+            .unwrap()
+            .as_str(),
+        "theirs_value"
+    );
+}
+
+#[test]
+fn test_cli_merge_adopts_dek_rotation_and_invalidates_old_tokens() {
+    let temp = tempdir().expect("Failed to create tempdir");
+    let temp_path = temp.path();
+    let base_path = temp_path.join("base.envseal");
+    let ours_path = temp_path.join("ours.envseal");
+    let theirs_path = temp_path.join("theirs.envseal");
+
+    create_fixture_vault(&base_path, None, &[("COMMON", "initial")]);
+    let base_vault = Vault::load_from_file(&base_path).unwrap();
+    let base_keys = base_vault.unlock(true).unwrap();
+    let old_token = base_vault
+        .create_token(
+            &base_keys.signing_key,
+            &base_keys.master_dek,
+            None,
+            None,
+            "ci-worker",
+            Some(3600),
+            None,
+            None,
+        )
+        .unwrap();
+    let old_payload =
+        TokenManager::verify_and_extract(&old_token, &base_vault.public_key).unwrap();
+    assert!(base_vault.decrypt_from_token(None, None, &old_payload).is_ok());
+
+    let mut ours_vault = base_vault.clone();
+    ours_vault.file_path = Some(ours_path.clone());
+    ours_vault
+        .set_entry(&base_keys, None, None, "OURS_KEY", "ours_value")
+        .unwrap();
+    ours_vault.save().unwrap();
+
+    let mut theirs_vault = base_vault.clone();
+    theirs_vault.file_path = Some(theirs_path.clone());
+    theirs_vault.rotate_dek(&base_keys).unwrap();
+    let rotated_keys = theirs_vault.unlock(true).unwrap();
+    assert_ne!(*rotated_keys.master_dek, *base_keys.master_dek);
+    theirs_vault
+        .set_entry(&rotated_keys, None, None, "THEIRS_KEY", "theirs_value")
+        .unwrap();
+    theirs_vault.save().unwrap();
+
+    envseal_cmd(temp_path)
+        .args([
+            "merge",
+            "--base",
+            base_path.to_str().unwrap(),
+            "--ours",
+            ours_path.to_str().unwrap(),
+            "--theirs",
+            theirs_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let merged = Vault::load_from_file(&ours_path).unwrap();
+    merged.verify_integrity().unwrap();
+    assert_eq!(merged.envelope, theirs_vault.envelope);
+    let merged_keys = merged.unlock(true).unwrap();
+    assert_ne!(*merged_keys.master_dek, *base_keys.master_dek);
+    for (key, expected) in [
+        ("COMMON", "initial"),
+        ("OURS_KEY", "ours_value"),
+        ("THEIRS_KEY", "theirs_value"),
+    ] {
+        assert_eq!(
+            merged
+                .get_entry(&merged_keys.master_dek, None, None, key)
+                .unwrap()
+                .as_str(),
+            expected
+        );
+    }
+    let old_payload = TokenManager::verify_and_extract(&old_token, &merged.public_key).unwrap();
+    assert!(merged
+        .decrypt_from_token(None, None, &old_payload)
+        .is_err());
+}
+
+#[test]
+fn test_cli_merge_adopts_metadata_when_entries_are_identical() {
+    let temp = tempdir().expect("Failed to create tempdir");
+    let temp_path = temp.path();
+    let base_path = temp_path.join("base.envseal");
+    let ours_path = temp_path.join("ours.envseal");
+    let theirs_path = temp_path.join("theirs.envseal");
+
+    create_fixture_vault(&base_path, None, &[("COMMON", "initial")]);
+    let base_vault = Vault::load_from_file(&base_path).unwrap();
+    let base_keys = base_vault.unlock(true).unwrap();
+
+    let mut ours_vault = base_vault.clone();
+    ours_vault.file_path = Some(ours_path.clone());
+    ours_vault
+        .set_entry(&base_keys, None, None, "SHARED", "same_value")
+        .unwrap();
+    ours_vault.save().unwrap();
+
+    let extra_identity = age::x25519::Identity::generate();
+    let mut theirs_vault = ours_vault.clone();
+    theirs_vault.file_path = Some(theirs_path.clone());
+    theirs_vault
+        .recipients
+        .push(extra_identity.to_public().to_string());
+    rewrap_vault_envelope(&mut theirs_vault, &base_keys);
+    theirs_vault.save().unwrap();
+    assert_eq!(ours_vault.entries, theirs_vault.entries);
+
+    envseal_cmd(temp_path)
+        .args([
+            "merge",
+            "--base",
+            base_path.to_str().unwrap(),
+            "--ours",
+            ours_path.to_str().unwrap(),
+            "--theirs",
+            theirs_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let merged = Vault::load_from_file(&ours_path).unwrap();
+    merged.verify_integrity().unwrap();
+    assert_eq!(merged.recipients, theirs_vault.recipients);
+    assert_eq!(merged.envelope, theirs_vault.envelope);
+}
+
+#[test]
+fn test_cli_merge_prunes_deleted_groups() {
+    let temp = tempdir().expect("Failed to create tempdir");
+    let temp_path = temp.path();
+    let base_path = temp_path.join("base.toml");
+    let ours_path = temp_path.join("ours.toml");
+    let theirs_path = temp_path.join("theirs.toml");
+
+    create_fixture_vault(&base_path, None, &[("COMMON", "initial")]);
+    let mut base_vault = Vault::load_from_file(&base_path).unwrap();
+    let base_keys = base_vault.unlock(true).unwrap();
+    base_vault
+        .set_entry(&base_keys, Some("obsolete"), None, "OLD_KEY", "old_value")
+        .unwrap();
+    base_vault.save().unwrap();
+
+    let mut ours_vault = base_vault.clone();
+    ours_vault.file_path = Some(ours_path.clone());
+    ours_vault
+        .set_entry(&base_keys, Some("project"), None, "OURS_KEY", "ours_value")
+        .unwrap();
+    ours_vault.save().unwrap();
+
+    let mut theirs_vault = base_vault.clone();
+    theirs_vault.file_path = Some(theirs_path.clone());
+    theirs_vault
+        .remove_entry(&base_keys.signing_key, Some("obsolete"), None, None)
+        .unwrap();
+    theirs_vault
+        .set_entry(
+            &base_keys,
+            Some("project"),
+            None,
+            "THEIRS_KEY",
+            "theirs_value",
+        )
+        .unwrap();
+    theirs_vault.save().unwrap();
+
+    envseal_cmd(temp_path)
+        .args([
+            "merge",
+            "--base",
+            base_path.to_str().unwrap(),
+            "--ours",
+            ours_path.to_str().unwrap(),
+            "--theirs",
+            theirs_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let merged = Vault::load_from_file(&ours_path).unwrap();
+    merged.verify_integrity().unwrap();
+    assert!(!merged.entries.contains_key("obsolete"));
+    let merged_keys = merged.unlock(true).unwrap();
+    for (key, expected) in [
+        ("COMMON", "initial"),
+        ("OURS_KEY", "ours_value"),
+        ("THEIRS_KEY", "theirs_value"),
+    ] {
+        assert_eq!(
+            merged
+                .get_entry(&merged_keys.master_dek, Some("project"), None, key)
+                .unwrap()
+                .as_str(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn test_cli_token_reads_reject_tampered_vault_metadata() {
+    let temp = tempdir().expect("Failed to create tempdir");
+    let temp_path = temp.path();
+    let vault_file = temp_path.join(".envseal");
+    create_fixture_vault(&vault_file, None, &[("TEXT_KEY", "text_value")]);
+
+    let cert_path = temp_path.join("tls.crt");
+    fs::write(&cert_path, b"secret-certificate").unwrap();
+    let mut vault = Vault::load_from_file(&vault_file).unwrap();
+    let keys = vault.unlock(true).unwrap();
+    vault
+        .set_file_entry(
+            &keys,
+            None,
+            None,
+            "CERT",
+            "CERT_PATH",
+            cert_path.as_path(),
+        )
+        .unwrap();
+    vault.save().unwrap();
+
+    let filter = vec!["CERT".to_string()];
+    let token = vault
+        .create_token(
+            &keys.signing_key,
+            &keys.master_dek,
+            None,
+            None,
+            "ci-worker",
+            Some(3600),
+            None,
+            Some(&filter),
+        )
+        .unwrap();
+    let token_file = temp_path.join("ci.token");
+    fs::write(&token_file, &token).unwrap();
+
+    let valid_out = temp_path.join("valid.crt");
+    envseal_cmd(temp_path)
+        .args([
+            "get",
+            "CERT",
+            "-o",
+            valid_out.to_str().unwrap(),
+            "--token",
+            token_file.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert_eq!(fs::read(&valid_out).unwrap(), b"secret-certificate");
+
+    let vault_text = fs::read_to_string(&vault_file).unwrap();
+    assert!(vault_text.contains("file_env = \"CERT_PATH\""));
+    let tampered = vault_text.replacen(
+        "file_env = \"CERT_PATH\"",
+        "file_env = \"TAMPERED_PATH\"",
+        1,
+    );
+    fs::write(&vault_file, tampered).unwrap();
+
+    let tampered_out = temp_path.join("tampered.crt");
+    envseal_cmd(temp_path)
+        .args([
+            "get",
+            "CERT",
+            "-o",
+            tampered_out.to_str().unwrap(),
+            "--token",
+            token_file.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("SEAL TAMPERED"));
+    assert!(!tampered_out.exists());
+
+    envseal_cmd(temp_path)
+        .args([
+            "export",
+            "-o",
+            temp_path.join("exported.env").to_str().unwrap(),
+            "--token",
+            token_file.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("SEAL TAMPERED"));
+
+    envseal_cmd(temp_path)
+        .args(["load", "--token", token_file.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("SEAL TAMPERED"));
+
+    #[cfg(unix)]
+    let (program, args) = ("sh", vec!["-c", "echo $CERT_PATH"]);
+    #[cfg(windows)]
+    let (program, args) = ("cmd.exe", vec!["/C", "echo %CERT_PATH%"]);
+    envseal_cmd(temp_path)
+        .arg("run")
+        .arg("--token")
+        .arg(&token_file)
+        .arg("--")
+        .arg(program)
+        .args(&args)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("SEAL TAMPERED"));
 }

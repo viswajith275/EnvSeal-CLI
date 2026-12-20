@@ -920,4 +920,32 @@ export EXPORTED_VAR='exported value'
             );
         }
     }
+
+    #[test]
+    fn test_token_decrypt_rejects_tampered_vault_metadata() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let mut vault = Vault::load(false, None).unwrap();
+        let keys = vault.unlock(true).unwrap();
+        vault
+            .set_entry(&keys, None, None, "SECRET_KEY", "secret-value")
+            .unwrap();
+        let token = vault
+            .create_token(
+                &keys.signing_key,
+                &keys.master_dek,
+                None,
+                None,
+                "ci-worker",
+                Some(3600),
+                None,
+                None,
+            )
+            .unwrap();
+        let payload = TokenManager::verify_and_extract(&token, &vault.public_key).unwrap();
+        assert!(vault.decrypt_from_token(None, None, &payload).is_ok());
+
+        vault.recipients.push("age1tamperedmetadata".to_string());
+        assert!(vault.decrypt_from_token(None, None, &payload).is_err());
+    }
 }

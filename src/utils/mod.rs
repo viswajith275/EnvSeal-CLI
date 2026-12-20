@@ -10,7 +10,34 @@ pub mod vault;
 use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::process::{Child, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 use tempfile::NamedTempFile;
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static INSTALL_HANDLER_ONCE: Once = Once::new();
+
+/// Trap interrupts so the parent stays alive to wait on/kill the child and drop temp files.
+pub fn install_interrupt_handler() {
+    INSTALL_HANDLER_ONCE.call_once(|| {
+        if let Err(err) = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst)) {
+            eprintln!("[envseal] warning: could not install interrupt handler: {err}");
+        }
+    });
+}
+
+pub fn wait_for_child(child: &mut Child) -> std::io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if INTERRUPTED.swap(false, Ordering::SeqCst) {
+            let _ = child.kill();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
 
 pub struct ShredOnDrop(pub NamedTempFile);
 

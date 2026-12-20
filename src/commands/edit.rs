@@ -1,6 +1,9 @@
 use crate::utils::format_env_value;
 use crate::utils::parse_env_lines;
-use crate::utils::{crypto, unlock, vault::Entry, vault::Vault, vault::BASE_TAG, ShredOnDrop};
+use crate::utils::{
+    crypto, install_interrupt_handler, unlock, vault::Entry, vault::Vault, vault::BASE_TAG,
+    wait_for_child, ShredOnDrop,
+};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
@@ -88,6 +91,7 @@ pub fn cmd_edit(
         }
     }
 
+    install_interrupt_handler();
     let mut temp = ShredOnDrop(NamedTempFile::new()?);
     temp.0.write_all(initial_content.as_bytes())?;
     temp.0.flush()?;
@@ -130,10 +134,14 @@ pub fn cmd_edit(
         }
     };
 
-    let status = Command::new(&parts[0])
+    let mut editor = Command::new(&parts[0]);
+    editor
         .args(&parts[1..])
-        .arg(temp.0.path())
-        .status()
+        .arg(temp.0.path());
+    let mut child = editor
+        .spawn()
+        .with_context(|| format!("Failed to run editor '{editor_var}' !!"))?;
+    let status = wait_for_child(&mut child)
         .with_context(|| format!("Failed to run editor '{editor_var}' !!"))?;
 
     if !status.success() {

@@ -93,6 +93,7 @@ pub fn resolve_environment(
     }
 
     let mut decrypted_envs = if let Some(token_str) = token {
+        vault.verify_integrity()?;
         let payload = TokenManager::verify_and_extract(token_str, &vault.public_key)?;
         let active_tag = tag.unwrap_or(BASE_TAG);
         let expected_scope = vault.tag_scope(group, active_tag)?;

@@ -1,5 +1,5 @@
 use crate::cli::MergeStrategy;
-use crate::utils::vault::{DecryptedValue, Entry, Group, Vault, BASE_TAG};
+use crate::utils::vault::{DecryptedValue, Entry, Vault, BASE_TAG, LOCAL_GROUP_NAME};
 use crate::utils::{crypto, unlock};
 use anyhow::{anyhow, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,6 +61,14 @@ fn resolve_entry<'a>(
     }
 }
 
+#[derive(Clone, Copy)]
+enum GroupAction {
+    Delete,
+    UseOurs,
+    UseTheirs,
+    Merge,
+}
+
 pub fn cmd_merge(
     base_path: &PathBuf,
     ours_path: &PathBuf,
@@ -115,7 +123,7 @@ pub fn cmd_merge(
 
     let base_vault = Vault::load_from_file(base_path)
         .context("Failed to load ancestor (base) vault from Git")?;
-    let mut ours_vault = Vault::load_from_file(ours_path)
+    let ours_vault = Vault::load_from_file(ours_path)
         .context("Failed to load current branch (ours) vault from Git")?;
     let theirs_vault = Vault::load_from_file(theirs_path)
         .context("Failed to load incoming branch (theirs) vault from Git")?;
@@ -130,14 +138,63 @@ pub fn cmd_merge(
         .verify_integrity()
         .context("Incoming 'theirs' vault signature check failed!")?;
 
-    if ours_vault.entries == theirs_vault.entries {
-        eprintln!("[envseal] Vault entries are identical. No reconciliation required.");
+    if ours_vault.recipients == theirs_vault.recipients
+        && ours_vault.envelope == theirs_vault.envelope
+        && ours_vault.public_key == theirs_vault.public_key
+        && ours_vault.entries == theirs_vault.entries
+    {
+        eprintln!("[envseal] Vault contents are identical. No reconciliation required.");
         return Ok(());
     }
 
     let ours_keys = unlock::sudo_unlock(&ours_vault, Some("current branch 'ours'"), true)?;
     let base_keys = unlock::sudo_unlock(&base_vault, Some("ancestor 'base'"), true)?;
     let theirs_keys = unlock::sudo_unlock(&theirs_vault, Some("incoming branch 'theirs'"), true)?;
+
+    let ours_state = (
+        &ours_vault.recipients,
+        &ours_vault.envelope,
+        &ours_vault.public_key,
+    );
+    let theirs_state = (
+        &theirs_vault.recipients,
+        &theirs_vault.envelope,
+        &theirs_vault.public_key,
+    );
+    let base_state = (
+        &base_vault.recipients,
+        &base_vault.envelope,
+        &base_vault.public_key,
+    );
+    let use_theirs = if ours_state == theirs_state {
+        false
+    } else if ours_state == base_state {
+        true
+    } else if theirs_state == base_state {
+        false
+    } else {
+        match strategy {
+            MergeStrategy::Ours => false,
+            MergeStrategy::Theirs => true,
+            MergeStrategy::Fail => {
+                return Err(anyhow!(
+                    "Merge conflict: recipients or vault key material changed differently on both branches."
+                ));
+            }
+        }
+    };
+    let result_keys = if use_theirs {
+        &theirs_keys
+    } else {
+        &ours_keys
+    };
+
+    let mut result_vault = if use_theirs {
+        theirs_vault.clone()
+    } else {
+        ours_vault.clone()
+    };
+    result_vault.file_path = Some(ours_path.clone());
 
     let all_groups: BTreeSet<String> = base_vault
         .entries
@@ -150,78 +207,46 @@ pub fn cmd_merge(
     let mut conflicts = Vec::new();
 
     for group_name in all_groups {
-        let in_base = base_vault.entries.contains_key(&group_name);
-        let in_ours = ours_vault.entries.contains_key(&group_name);
-        let in_theirs = theirs_vault.entries.contains_key(&group_name);
+        let base_g = base_vault.entries.get(&group_name);
+        let ours_g = ours_vault.entries.get(&group_name);
+        let theirs_g = theirs_vault.entries.get(&group_name);
 
-        match (in_base, in_ours, in_theirs) {
-            (true, true, false) => {
-                let ours_grp = ours_vault.entries.get(&group_name);
-                let base_grp = base_vault.entries.get(&group_name);
-                if ours_grp == base_grp {
-                    ours_vault.entries.remove(&group_name);
-                    eprintln!("[envseal] Group '{group_name}' deleted on incoming branch (no local changes) — removed.");
+        let action = match (base_g.is_some(), ours_g.is_some(), theirs_g.is_some()) {
+            (true, true, false) if ours_g == base_g => GroupAction::Delete,
+            (true, true, false) => match strategy {
+                MergeStrategy::Ours => GroupAction::UseOurs,
+                MergeStrategy::Theirs => GroupAction::Delete,
+                MergeStrategy::Fail => {
+                    conflicts.push(format!(
+                        "Group '{group_name}' modified locally but deleted on incoming branch."
+                    ));
                     continue;
                 }
-                match strategy {
-                    MergeStrategy::Theirs => {
-                        ours_vault.entries.remove(&group_name);
-                        continue;
-                    }
-                    MergeStrategy::Ours => continue,
-                    _ => {
-                        conflicts.push(format!(
-                            "Group '{group_name}' modified locally but deleted on incoming branch."
-                        ));
-                        continue;
-                    }
-                }
-            }
-            (true, false, true) => {
-                let theirs_grp = theirs_vault.entries.get(&group_name);
-                let base_grp = base_vault.entries.get(&group_name);
-                if theirs_grp == base_grp {
+            },
+            (true, false, true) if theirs_g == base_g => GroupAction::Delete,
+            (true, false, true) => match strategy {
+                MergeStrategy::Ours => GroupAction::Delete,
+                MergeStrategy::Theirs => GroupAction::UseTheirs,
+                MergeStrategy::Fail => {
+                    conflicts.push(format!(
+                        "Group '{group_name}' deleted locally but modified on incoming branch."
+                    ));
                     continue;
                 }
-                match strategy {
-                    MergeStrategy::Ours => continue,
-                    MergeStrategy::Theirs => {
-                        ours_vault
-                            .entries
-                            .insert(group_name.clone(), theirs_grp.unwrap().clone());
-                        continue;
-                    }
-                    _ => {
-                        conflicts.push(format!(
-                            "Group '{group_name}' deleted locally but modified on incoming branch."
-                        ));
-                        continue;
-                    }
-                }
-            }
-            (true, false, false) => continue,
-            _ => {}
-        }
+            },
+            (true, false, false) => GroupAction::Delete,
+            _ => GroupAction::Merge,
+        };
 
-        if !conflicts.is_empty() {
-            break;
+        if matches!(action, GroupAction::Delete) {
+            result_vault.entries.remove(&group_name);
+            continue;
         }
-
-        ours_vault
-            .entries
-            .entry(group_name.clone())
-            .or_insert_with(|| Group {
-                link: PathBuf::new(),
-                base: BTreeMap::new(),
-                tags: BTreeMap::new(),
-            });
 
         let mut all_tags = BTreeSet::new();
         all_tags.insert(BASE_TAG.to_string());
-        for v in [&base_vault, &ours_vault, &theirs_vault] {
-            if let Some(g) = v.entries.get(&group_name) {
-                all_tags.extend(g.tags.keys().cloned());
-            }
+        for g in [base_g, ours_g, theirs_g].into_iter().flatten() {
+            all_tags.extend(g.tags.keys().cloned());
         }
 
         for tag_name in all_tags {
@@ -233,84 +258,110 @@ pub fn cmd_merge(
                 fetch_scope_map(&ours_vault, &group_name, tag_opt, &ours_keys.master_dek)?;
             let theirs_entries =
                 fetch_scope_map(&theirs_vault, &group_name, tag_opt, &theirs_keys.master_dek)?;
+            let result_entries = if use_theirs {
+                &theirs_entries
+            } else {
+                &ours_entries
+            };
 
-            let all_keys: BTreeSet<String> = base_entries
-                .keys()
-                .chain(ours_entries.keys())
-                .chain(theirs_entries.keys())
-                .cloned()
-                .collect();
+            let mut all_keys = BTreeSet::new();
+            match action {
+                GroupAction::UseOurs => {
+                    all_keys.extend(ours_entries.keys().chain(result_entries.keys()).cloned())
+                }
+                GroupAction::UseTheirs => all_keys.extend(
+                    theirs_entries
+                        .keys()
+                        .chain(result_entries.keys())
+                        .cloned(),
+                ),
+                GroupAction::Merge => all_keys.extend(
+                    base_entries
+                        .keys()
+                        .chain(ours_entries.keys())
+                        .chain(theirs_entries.keys())
+                        .cloned(),
+                ),
+                GroupAction::Delete => unreachable!(),
+            }
 
             for key in all_keys {
-                let v_base = base_entries.get(&key);
-                let v_ours = ours_entries.get(&key);
-                let v_theirs = theirs_entries.get(&key);
-
-                match resolve_entry(v_base, v_ours, v_theirs, *strategy) {
-                    Some(Some(resolved_val)) => {
-                        if v_ours == Some(resolved_val) {
+                let current = result_entries.get(&key);
+                let resolved: Option<&DecryptedValue> = match action {
+                    GroupAction::UseOurs => ours_entries.get(&key),
+                    GroupAction::UseTheirs => theirs_entries.get(&key),
+                    GroupAction::Merge => match resolve_entry(
+                        base_entries.get(&key),
+                        ours_entries.get(&key),
+                        theirs_entries.get(&key),
+                        *strategy,
+                    ) {
+                        Some(value) => value,
+                        None => {
+                            conflicts.push(format!(
+                                "Key '{key}' in group '{group_name}' [tag: '{tag_name}'] (conflicting modifications)"
+                            ));
                             continue;
                         }
+                    },
+                    GroupAction::Delete => unreachable!(),
+                };
+                if resolved == current {
+                    continue;
+                }
 
-                        match resolved_val {
-                            DecryptedValue::Text(val) => {
-                                if matches!(v_ours, Some(DecryptedValue::File { .. })) {
-                                    ours_vault.remove_entry(
-                                        &ours_keys.signing_key,
-                                        Some(&group_name),
-                                        tag_opt,
-                                        Some(&key),
-                                    )?;
-                                }
-                                ours_vault.set_entry(
-                                    &ours_keys,
-                                    Some(&group_name),
-                                    tag_opt,
-                                    &key,
-                                    val.as_str(),
-                                )?;
-                            }
-                            DecryptedValue::File {
-                                env_name,
-                                bytes,
-                                file_name,
-                                file_mode,
-                            } => {
-                                if matches!(v_ours, Some(DecryptedValue::Text(_))) {
-                                    ours_vault.remove_entry(
-                                        &ours_keys.signing_key,
-                                        Some(&group_name),
-                                        tag_opt,
-                                        Some(&key),
-                                    )?;
-                                }
-                                ours_vault.set_file_entry_raw(
-                                    &ours_keys,
-                                    Some(&group_name),
-                                    tag_opt,
-                                    &key,
-                                    env_name,
-                                    bytes.as_slice(),
-                                    file_name.clone(),
-                                    *file_mode,
-                                )?;
-                            }
-                        }
-                    }
-                    Some(None) => {
-                        if v_ours.is_some() {
-                            ours_vault.remove_entry(
-                                &ours_keys.signing_key,
+                match resolved {
+                    Some(DecryptedValue::Text(val)) => {
+                        if matches!(current, Some(DecryptedValue::File { .. })) {
+                            result_vault.remove_entry(
+                                &result_keys.signing_key,
                                 Some(&group_name),
                                 tag_opt,
                                 Some(&key),
                             )?;
                         }
+                        result_vault.set_entry(
+                            result_keys,
+                            Some(&group_name),
+                            tag_opt,
+                            &key,
+                            val.as_str(),
+                        )?;
+                    }
+                    Some(DecryptedValue::File {
+                        env_name,
+                        bytes,
+                        file_name,
+                        file_mode,
+                    }) => {
+                        if matches!(current, Some(DecryptedValue::Text(_))) {
+                            result_vault.remove_entry(
+                                &result_keys.signing_key,
+                                Some(&group_name),
+                                tag_opt,
+                                Some(&key),
+                            )?;
+                        }
+                        result_vault.set_file_entry_raw(
+                            result_keys,
+                            Some(&group_name),
+                            tag_opt,
+                            &key,
+                            env_name,
+                            bytes.as_slice(),
+                            file_name.clone(),
+                            *file_mode,
+                        )?;
                     }
                     None => {
-                        conflicts.push(format!(
-                            "Key '{key}' in group '{group_name}' [tag: '{tag_name}'] (conflicting modifications)"
-                        ));
+                        if current.is_some() {
+                            result_vault.remove_entry(
+                                &result_keys.signing_key,
+                                Some(&group_name),
+                                tag_opt,
+                                Some(&key),
+                            )?;
+                        }
                     }
                 }
             }
@@ -325,13 +376,16 @@ pub fn cmd_merge(
         return Err(anyhow!("Merge halted due to conflicts. Resolve manually or re-run with --strategy=ours or --strategy=theirs."));
     }
 
-    ours_vault.entries.retain(|_, g| {
-        g.tags.retain(|_, t| !t.entries.is_empty());
-        !g.base.is_empty() || !g.tags.is_empty()
+    let is_local = result_vault.is_local();
+    result_vault.entries.retain(|group_name, group| {
+        group.tags.retain(|_, tag| !tag.entries.is_empty());
+        !group.base.is_empty()
+            || !group.tags.is_empty()
+            || (is_local && group_name == LOCAL_GROUP_NAME)
     });
 
-    ours_vault.seal_integrity(&ours_keys.signing_key)?;
-    ours_vault.save()?;
+    result_vault.seal_integrity(&result_keys.signing_key)?;
+    result_vault.save()?;
 
     let _ = fs::remove_file(format!("{}.lock", ours_path.display()));
 
