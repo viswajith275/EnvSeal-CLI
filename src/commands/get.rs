@@ -50,6 +50,10 @@ pub fn cmd_get(
                     use std::os::unix::fs::OpenOptionsExt;
                     let mode = file_mode.unwrap_or(0o600);
                     opts.mode(mode);
+                    if out_path.exists() {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(mode))?;
+                    }
                 }
                 let mut f = opts.open(out_path)?;
                 f.write_all(&bytes)?;

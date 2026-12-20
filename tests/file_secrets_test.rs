@@ -57,6 +57,11 @@ impl FileTestHarness {
 
     fn cmd(&self) -> Command {
         let mut cmd = Command::cargo_bin("envseal").expect("Failed to locate envseal binary");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
         cmd.current_dir(&self.local_dir);
         cmd.env_remove("ENVSEAL_TEST_PATH");
         cmd.env_remove("ENVSEAL_TOKEN");
@@ -103,7 +108,8 @@ fn test_file_secret_set_and_get_out_roundtrip() {
     let extracted_path = harness.local_dir.join("extracted.crt");
     harness
         .cmd()
-        .args(["get", "TLS_CERT", "-o", extracted_path.to_str().unwrap()])
+        .args(["get", "TLS_CERT", "-o"])
+        .arg(&extracted_path)
         .assert()
         .success()
         .stderr(predicate::str::contains(
@@ -116,6 +122,14 @@ fn test_file_secret_set_and_get_out_roundtrip() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&extracted_path, fs::Permissions::from_mode(0o644)).unwrap();
+        harness
+            .cmd()
+            .args(["get", "TLS_CERT", "-o"])
+            .arg(&extracted_path)
+            .assert()
+            .success();
+
         let perms = fs::metadata(&extracted_path).unwrap().permissions();
         assert_eq!(perms.mode() & 0o777, 0o600);
     }
