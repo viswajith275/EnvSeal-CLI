@@ -37,10 +37,18 @@ impl SessionManager {
         let session = SessionData { keys, expires_at };
         let serialized_bytes = Zeroizing::new(serde_json::to_vec(&session)?);
         let serialized = base64::engine::general_purpose::STANDARD.encode(&*serialized_bytes);
-        if let Ok(entry) = Self::get_entry(scope) {
-            let _ = entry.set_password(&serialized);
-        }
+        let entry = Self::get_entry(scope)?;
+        entry.set_password(&serialized)?;
         Ok(())
+    }
+
+    /// Caches keys, warning instead of failing when the OS keyring is unavailable.
+    pub fn cache_keys_or_warn(scope: &str, keys: CachedKeys) {
+        if let Err(err) = Self::cache_keys(scope, keys) {
+            eprintln!(
+                "[envseal] warning: could not cache session keys for scope '{scope}': {err}. You may be prompted again on the next command."
+            );
+        }
     }
 
     /// Removes the cached keys

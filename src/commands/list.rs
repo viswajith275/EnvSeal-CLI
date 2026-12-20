@@ -5,11 +5,28 @@ use std::io::{stdout, IsTerminal};
 pub fn cmd_list(
     group: Option<&str>,
     tag: Option<&str>,
+    groups: bool,
+    tags: bool,
     global: bool,
     pref: Option<&str>,
 ) -> Result<()> {
     let vault = Vault::load(global, pref)?;
     vault.verify_integrity()?;
+
+    if groups {
+        for name in vault.list_groups() {
+            println!("{name}");
+        }
+        return Ok(());
+    }
+
+    if tags {
+        for name in vault.list_tags(group)? {
+            println!("{name}");
+        }
+        return Ok(());
+    }
+
     let auto_tag = resolve::auto_tag(&vault, group, tag);
     let secrets = vault.list_secrets(group, auto_tag.as_deref())?;
     if stdout().is_terminal() {

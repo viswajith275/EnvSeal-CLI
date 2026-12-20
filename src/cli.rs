@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[command(
     name = "envseal",
     about = "Encrypted vault for secrets and API keys stop committing plaintext .env files.",
-    version = "v6.3.0",
+    version = "v6.3.1",
     propagate_version = true
 )]
 pub struct Cli {
@@ -17,7 +17,7 @@ pub struct Cli {
     #[arg(short = 'G', long, global = true)]
     pub global: bool,
 
-    /// Disable loading fallback passwords from environment variables
+    /// Disable loading identity keys from environment variables
     #[arg(long, global = true, action = ArgAction::SetTrue)]
     pub no_env: bool,
 
@@ -89,8 +89,8 @@ pub enum Commands {
     },
     /// Initialize a new encrypted vault
     ///
-    /// Creates an encrypted seal in the target location, configured with a master
-    /// password and automatic Git merge/diff attributes.
+    /// Creates an encrypted seal in the target location, configured with recipient
+    /// public keys and automatic Git merge/diff attributes.
     Init {
         /// Create a local vault ('.envseal') in the current directory
         #[arg(short, long)]
@@ -115,10 +115,10 @@ pub enum Commands {
         init: bool,
     },
 
-    /// Clear the master password from the session cache
+    /// Clear cached session keys from the OS keyring
     ///
-    /// Securely wipes the cached master key from memory, requiring password
-    /// re-entry on the next operation.
+    /// Securely wipes the cached vault keys so the next operation must unlock
+    /// the vault again.
     Clear,
 
     /// Link a variable group as default for the current directory
@@ -276,6 +276,14 @@ pub enum Commands {
         /// Filter by tag
         #[arg(short, long)]
         tag: Option<String>,
+
+        /// List all groups in the vault
+        #[arg(long, conflicts_with_all = ["group", "tag", "tags"])]
+        groups: bool,
+
+        /// List tags inside a group (defaults to linked group)
+        #[arg(long, conflicts_with = "tag")]
+        tags: bool,
     },
 
     /// Execute a command with decrypted secrets injected into its environment

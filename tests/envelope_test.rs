@@ -10,7 +10,9 @@ fn malformed_identity_file_does_not_hide_valid_identity() {
     fs::write(&bad, "not an age identity").unwrap();
     fs::write(
         &good,
-        age::x25519::Identity::generate().to_string().expose_secret(),
+        age::x25519::Identity::generate()
+            .to_string()
+            .expose_secret(),
     )
     .unwrap();
 

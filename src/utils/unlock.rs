@@ -1,5 +1,4 @@
 use crate::utils::{
-    crypto,
     session::{CachedKeys, SessionManager},
     vault::{Vault, VaultKeys},
 };
@@ -13,7 +12,6 @@ pub fn sudo_unlock(vault: &Vault, label: Option<&str>, allow_env: bool) -> Resul
     if let Ok(Some(CachedKeys::Master { dek, seed })) = SessionManager::get_active_keys(&scope) {
         vault.verify_integrity()?;
         return Ok(VaultKeys {
-            master_kek: Zeroizing::new([0u8; crypto::KEY_LEN]),
             master_dek: Zeroizing::new(dek),
             signing_key: SigningKey::from_bytes(&seed),
         });
@@ -23,7 +21,7 @@ pub fn sudo_unlock(vault: &Vault, label: Option<&str>, allow_env: bool) -> Resul
         None => "Failed to unlock vault!!".to_string(),
     })?;
 
-    let _ = SessionManager::cache_keys(
+    SessionManager::cache_keys_or_warn(
         &scope,
         CachedKeys::Master {
             dek: *keys.master_dek,

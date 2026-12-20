@@ -23,17 +23,14 @@ fn envseal_cmd(dir: &Path) -> Command {
 }
 
 // uses default local recipient file for test fixture generation; upgrade path: isolate test runs with dedicated in-memory mock backend
-fn create_fixture_vault(
+fn create_fixture_vault_with_key(
     path: &Path,
     recipient: Option<&str>,
     entries: &[(&str, &str)],
-) -> (Vault, String) {
-    let (recip, secret) = match recipient {
-        Some(r) => (r.to_string(), String::new()),
-        None => {
-            let default_recip = envelope::get_or_create_default_recipient().unwrap();
-            (default_recip, String::new())
-        }
+) -> (Vault, ed25519_dalek::SigningKey) {
+    let recip = match recipient {
+        Some(r) => r.to_string(),
+        None => envelope::get_or_create_default_recipient().unwrap(),
     };
 
     let signing_seed = crypto::generate_dek();
@@ -84,7 +81,30 @@ fn create_fixture_vault(
     };
     vault.seal_integrity(&signing_key).unwrap();
     vault.save().unwrap();
-    (vault, secret)
+    (vault, signing_key)
+}
+
+fn create_fixture_vault(
+    path: &Path,
+    recipient: Option<&str>,
+    entries: &[(&str, &str)],
+) -> (Vault, String) {
+    let (vault, _) = create_fixture_vault_with_key(path, recipient, entries);
+    (vault, String::new())
+}
+
+fn find_file_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
+    for entry in fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
+        if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, name) {
+                return Some(found);
+            }
+        } else if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+            return Some(path);
+        }
+    }
+    None
 }
 
 #[test]
@@ -153,7 +173,9 @@ fn test_cli_zero_trust_token_read_and_export_flow() {
         .arg(&token_file)
         .assert()
         .failure()
-        .stderr(predicate::str::contains("No entry named 'INTERNAL_TOKEN' found"));
+        .stderr(predicate::str::contains(
+            "No entry named 'INTERNAL_TOKEN' found",
+        ));
 
     let export_dest = temp_path.join("exported.env");
     let mut export_cmd = envseal_cmd(temp_path);
@@ -468,6 +490,100 @@ fn test_cli_token_and_list_commands() {
 }
 
 #[test]
+fn test_cli_list_groups_and_tags_and_prune_empty_tag() {
+    let harness = OverlayTestHarness::new();
+    harness.bootstrap_dual_vaults();
+
+    harness
+        .cmd()
+        .args(["set", "-G", "-g", "personal", "-t", "prod", "PROD_KEY"])
+        .write_stdin("prod-val")
+        .assert()
+        .success();
+    harness
+        .cmd()
+        .args(["set", "-G", "-g", "other", "OTHER_KEY"])
+        .write_stdin("other-val")
+        .assert()
+        .success();
+
+    harness
+        .cmd()
+        .args(["list", "-G", "--groups"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("personal"))
+        .stdout(predicate::str::contains("other"));
+
+    harness
+        .cmd()
+        .args(["list", "-G", "--tags", "-g", "personal"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("base"))
+        .stdout(predicate::str::contains("prod"));
+
+    harness
+        .cmd()
+        .args([
+            "remove", "-G", "-g", "personal", "-t", "prod", "--force", "PROD_KEY",
+        ])
+        .assert()
+        .success();
+
+    harness
+        .cmd()
+        .args(["list", "-G", "--tags", "-g", "personal"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("base"))
+        .stdout(predicate::str::contains("prod").not());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_edit_prunes_empty_tag() {
+    let harness = OverlayTestHarness::new();
+    harness
+        .cmd()
+        .args(["init", "-l", "-r", &harness.recipient_pub])
+        .assert()
+        .success();
+    harness
+        .cmd()
+        .args(["set", "-t", "dev", "DEV_KEY"])
+        .write_stdin("dev-val")
+        .assert()
+        .success();
+
+    let editor = harness.local_dir.join("editor.sh");
+    fs::write(
+        &editor,
+        "#!/bin/sh\ngrep '^#' \"$1\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    harness
+        .cmd()
+        .env("EDITOR", editor.to_str().unwrap())
+        .args(["edit", "-t", "dev"])
+        .assert()
+        .success();
+
+    harness
+        .cmd()
+        .args(["list", "--tags"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("base"))
+        .stdout(predicate::str::contains("dev").not());
+}
+
+#[test]
 fn test_cli_recipient_lifecycle() {
     let temp = tempdir().expect("Failed to create tempdir");
     let temp_path = temp.path();
@@ -601,6 +717,25 @@ fn test_recipient_lookup_by_name_or_index() {
 }
 
 #[test]
+fn test_cli_recipient_add_normalizes_legacy_named_entries() {
+    let temp = tempdir().expect("Failed to create tempdir");
+    let temp_path = temp.path();
+    let vault_file = temp_path.join(".envseal");
+    let default_recip = envelope::get_or_create_default_recipient().unwrap();
+    let legacy_entry = format!("{default_recip} #legacy-name");
+    create_fixture_vault(&vault_file, Some(&legacy_entry), &[("SECRET", "val")]);
+
+    envseal_cmd(temp_path)
+        .args(["recipient", "add", &default_recip])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("already present"));
+
+    let vault = Vault::load_from_file(&vault_file).unwrap();
+    assert_eq!(vault.recipients.len(), 1);
+}
+
+#[test]
 fn test_branch_binding_and_precommit_shield() {
     let dir = tempdir().unwrap();
     let p = dir.path();
@@ -658,6 +793,8 @@ impl OverlayTestHarness {
         cmd.current_dir(&self.local_dir);
         cmd.env_remove("ENVSEAL_TEST_PATH");
         cmd.env_remove("ENVSEAL_TOKEN");
+        cmd.env_remove("VISUAL");
+        cmd.env_remove("EDITOR");
         cmd.env("ENVSEAL_IDENTITY", &self.identity_sec);
 
         // Direct OS configuration directories to our temporary config folder
@@ -766,6 +903,76 @@ fn test_cli_override_flag_conflicts_and_validations() {
         .stderr(predicate::str::contains(
             "Use --group and --tag instead of --global-group and --global-tag",
         ));
+}
+
+#[test]
+fn test_cli_selective_override_skips_unrequested_corrupt_global_entry() {
+    let harness = OverlayTestHarness::new();
+    harness
+        .cmd()
+        .args(["init", "-G", "-r", &harness.recipient_pub])
+        .assert()
+        .success();
+    let global_path = find_file_recursive(&harness.config_dir, "seal-encrypted.toml")
+        .expect("global vault not found");
+    let (mut global_vault, signing_key) = create_fixture_vault_with_key(
+        &global_path,
+        Some(&harness.recipient_pub),
+        &[("GOOD_KEY", "global-good"), ("BROKEN_KEY", "global-broken")],
+    );
+    global_vault
+        .entries
+        .get_mut("project")
+        .unwrap()
+        .base
+        .get_mut("BROKEN_KEY")
+        .unwrap()
+        .ciphertext[0] ^= 0xff;
+    global_vault.seal_integrity(&signing_key).unwrap();
+    global_vault.save().unwrap();
+
+    create_fixture_vault(
+        &harness.local_dir.join(".envseal"),
+        Some(&harness.recipient_pub),
+        &[("LOCAL_KEY", "local-value")],
+    );
+
+    #[cfg(unix)]
+    let (prog, args) = ("sh", vec!["-c", "echo G=$GOOD_KEY L=$LOCAL_KEY"]);
+    #[cfg(windows)]
+    let (prog, args) = ("cmd.exe", vec!["/C", "echo G=%GOOD_KEY% L=%LOCAL_KEY%"]);
+
+    harness
+        .cmd()
+        .args([
+            "run",
+            "--override",
+            "GOOD_KEY",
+            "--global-group",
+            "project",
+            "--",
+            prog,
+        ])
+        .args(&args)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("G=global-good"))
+        .stdout(predicate::str::contains("L=local-value"));
+
+    harness
+        .cmd()
+        .args([
+            "run",
+            "--with-global",
+            "--global-group",
+            "project",
+            "--",
+            prog,
+        ])
+        .args(&args)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Decryption failed"));
 }
 
 #[test]
@@ -1168,7 +1375,12 @@ fn test_cli_recipient_github_username_sanitization() {
         .success();
 
     // Invalid GitHub usernames with path traversal or illegal chars must be rejected
-    for invalid in &["@../evil-path", "@invalid?user", "@-starts-with-dash", "@toolong-username-over-39-chars-should-be-rejected-immediately"] {
+    for invalid in &[
+        "@../evil-path",
+        "@invalid?user",
+        "@-starts-with-dash",
+        "@toolong-username-over-39-chars-should-be-rejected-immediately",
+    ] {
         let mut add_cmd = envseal_cmd(temp_path);
         add_cmd
             .args(["recipient", "add", invalid])
@@ -1216,8 +1428,7 @@ fn rewrap_vault_envelope(vault: &mut Vault, keys: &VaultKeys) {
 }
 
 fn envelope_opens_for(envelope: &str, identity: &age::x25519::Identity) -> bool {
-    let Ok(decryptor) =
-        age::Decryptor::new(age::armor::ArmoredReader::new(envelope.as_bytes()))
+    let Ok(decryptor) = age::Decryptor::new(age::armor::ArmoredReader::new(envelope.as_bytes()))
     else {
         return false;
     };
@@ -1262,7 +1473,10 @@ fn test_cli_merge_adopts_recipient_revocation() {
         .set_entry(&base_keys, None, None, "THEIRS_KEY", "theirs_value")
         .unwrap();
     theirs_vault.save().unwrap();
-    assert!(!envelope_opens_for(&theirs_vault.envelope, &revoked_identity));
+    assert!(!envelope_opens_for(
+        &theirs_vault.envelope,
+        &revoked_identity
+    ));
 
     envseal_cmd(temp_path)
         .args([
@@ -1323,9 +1537,10 @@ fn test_cli_merge_adopts_dek_rotation_and_invalidates_old_tokens() {
             None,
         )
         .unwrap();
-    let old_payload =
-        TokenManager::verify_and_extract(&old_token, &base_vault.public_key).unwrap();
-    assert!(base_vault.decrypt_from_token(None, None, &old_payload).is_ok());
+    let old_payload = TokenManager::verify_and_extract(&old_token, &base_vault.public_key).unwrap();
+    assert!(base_vault
+        .decrypt_from_token(None, None, &old_payload, None)
+        .is_ok());
 
     let mut ours_vault = base_vault.clone();
     ours_vault.file_path = Some(ours_path.clone());
@@ -1377,7 +1592,7 @@ fn test_cli_merge_adopts_dek_rotation_and_invalidates_old_tokens() {
     }
     let old_payload = TokenManager::verify_and_extract(&old_token, &merged.public_key).unwrap();
     assert!(merged
-        .decrypt_from_token(None, None, &old_payload)
+        .decrypt_from_token(None, None, &old_payload, None)
         .is_err());
 }
 
@@ -1512,14 +1727,7 @@ fn test_cli_token_reads_reject_tampered_vault_metadata() {
     let mut vault = Vault::load_from_file(&vault_file).unwrap();
     let keys = vault.unlock(true).unwrap();
     vault
-        .set_file_entry(
-            &keys,
-            None,
-            None,
-            "CERT",
-            "CERT_PATH",
-            cert_path.as_path(),
-        )
+        .set_file_entry(&keys, None, None, "CERT", "CERT_PATH", cert_path.as_path())
         .unwrap();
     vault.save().unwrap();
 

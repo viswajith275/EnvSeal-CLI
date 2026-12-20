@@ -29,6 +29,9 @@ pub fn install_interrupt_handler() {
 }
 
 pub fn wait_for_child(child: &mut Child) -> std::io::Result<ExitStatus> {
+    // Poll quickly for the first second so short-lived commands don't pay backoff latency,
+    // then slow down to keep idle CPU usage low for long-running children.
+    let mut polls = 0u32;
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
@@ -36,7 +39,9 @@ pub fn wait_for_child(child: &mut Child) -> std::io::Result<ExitStatus> {
         if INTERRUPTED.swap(false, Ordering::SeqCst) {
             let _ = child.kill();
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        let delay_ms = if polls < 100 { 10 } else { 100 };
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        polls += 1;
     }
 }
 

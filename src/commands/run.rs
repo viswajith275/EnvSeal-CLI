@@ -43,6 +43,7 @@ pub fn cmd_run(
         token_str.as_deref(),
         allow_env,
         Some(&override_val),
+        None,
     )?;
 
     let mut child = Command::new(&command[0]);

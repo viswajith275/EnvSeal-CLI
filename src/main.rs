@@ -1,11 +1,11 @@
 mod cli;
 mod commands;
-mod utils;
 
 use anyhow::{anyhow, Ok, Result};
 use clap::Parser;
 use cli::{Cli, Commands};
-use envseal::utils::git;
+use envseal::utils;
+use utils::git;
 
 fn main() -> Result<std::process::ExitCode> {
     let cli = Cli::parse();
@@ -16,7 +16,7 @@ fn main() -> Result<std::process::ExitCode> {
     if global && pref.is_some() {
         return Err(anyhow!(
             "Conflict: Cannot use --env with --global.\n\
-             UseCase: The global vault uses 'Tags' to manage environments (e.g., 'envseal protag prod'), \
+             UseCase: The global vault uses 'Tags' to manage environments (e.g., 'envseal -G -t prod get KEY'), \
              whereas --env is strictly for managing multiple local files like .prod.envseal."
         ));
     }
@@ -142,8 +142,13 @@ fn main() -> Result<std::process::ExitCode> {
             force,
             allow_env,
         )?,
-        Commands::List { group, tag } => {
-            commands::list::cmd_list(group.as_deref(), tag.as_deref(), global, pref)?
+        Commands::List {
+            group,
+            tag,
+            groups,
+            tags,
+        } => {
+            commands::list::cmd_list(group.as_deref(), tag.as_deref(), groups, tags, global, pref)?
         }
         Commands::Import { group, tag, path } => commands::import::cmd_import(
             group.as_deref(),

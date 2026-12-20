@@ -76,6 +76,7 @@ pub fn cmd_load(
         token_str.as_deref(),
         allow_env,
         Some(&override_val),
+        (!keys.is_empty()).then_some(keys.as_slice()),
     )?;
 
     if !keys.is_empty() {

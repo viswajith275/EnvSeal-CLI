@@ -3,7 +3,6 @@ use super::{crypto, envelope};
 use anyhow::{anyhow, Context, Result};
 use directories::ProjectDirs;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use fs2::FileExt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -23,7 +22,6 @@ pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct VaultKeys {
-    pub master_kek: Zeroizing<[u8; crypto::KEY_LEN]>,
     pub master_dek: Zeroizing<[u8; crypto::KEY_LEN]>,
     #[zeroize(skip)]
     pub signing_key: SigningKey,
@@ -32,7 +30,6 @@ pub struct VaultKeys {
 impl fmt::Debug for VaultKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VaultKeys")
-            .field("master_kek", &"[REDACTED]")
             .field("master_dek", &"[REDACTED]")
             .field("signing_key", &"[REDACTED]")
             .finish()
@@ -280,13 +277,32 @@ fn validate_scope_bindings(
 
 impl Entry {
     pub fn decrypt(&self, entry_key: &[u8; crypto::KEY_LEN]) -> Result<DecryptedValue> {
-        let pt_bytes = Zeroizing::new(crypto::decrypt(entry_key, &self.nonce, &self.ciphertext)?);
+        let mut pt_bytes =
+            Zeroizing::new(crypto::decrypt(entry_key, &self.nonce, &self.ciphertext)?);
 
         if let Some(env_name) = &self.file_env {
             let is_zstd = pt_bytes.len() >= 4 && pt_bytes[0..4] == ZSTD_MAGIC;
             let final_bytes = if is_zstd {
-                Zeroizing::new(zstd::stream::decode_all(pt_bytes.as_slice())?)
+                let mut decoder = zstd::stream::read::Decoder::new(pt_bytes.as_slice())?;
+                let mut decompressed = Vec::new();
+                decoder
+                    .by_ref()
+                    .take(MAX_SECRET_FILE_SIZE + 1)
+                    .read_to_end(&mut decompressed)?;
+                if decompressed.len() as u64 > MAX_SECRET_FILE_SIZE {
+                    anyhow::bail!(
+                        "File secret exceeds the maximum supported size of {} MB",
+                        MAX_SECRET_FILE_SIZE / (1024 * 1024)
+                    );
+                }
+                Zeroizing::new(decompressed)
             } else {
+                if pt_bytes.len() as u64 > MAX_SECRET_FILE_SIZE {
+                    anyhow::bail!(
+                        "File secret exceeds the maximum supported size of {} MB",
+                        MAX_SECRET_FILE_SIZE / (1024 * 1024)
+                    );
+                }
                 pt_bytes
             };
             Ok(DecryptedValue::File {
@@ -296,11 +312,21 @@ impl Entry {
                 file_mode: self.file_mode.map(|m| (m & 0o700) | 0o600),
             })
         } else {
-            let text = String::from_utf8(pt_bytes.to_vec())
-                .context("Decrypted value is not valid UTF-8")?;
+            let bytes = std::mem::take(&mut *pt_bytes);
+            let text = match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(err) => {
+                    drop(Zeroizing::new(err.into_bytes()));
+                    anyhow::bail!("Decrypted value is not valid UTF-8");
+                }
+            };
             Ok(DecryptedValue::Text(Zeroizing::new(text)))
         }
     }
+}
+
+fn matches_key_filter(name: &str, filter: Option<&[&str]>) -> bool {
+    filter.is_none_or(|keys| keys.is_empty() || keys.contains(&name))
 }
 
 impl Vault {
@@ -333,18 +359,49 @@ impl Vault {
         Ok(())
     }
 
+    pub fn scope_entries(&self, group_name: &str, tag: &str) -> Option<&BTreeMap<String, Entry>> {
+        let group = self.entries.get(group_name)?;
+        if tag == BASE_TAG {
+            Some(&group.base)
+        } else {
+            group.tags.get(tag).map(|t| &t.entries)
+        }
+    }
+
+    /// Returns effective entries for a group/tag with the active tag overriding base,
+    /// paired with the tag scope each entry was encrypted under.
+    pub fn effective_entries<'a, 'b>(
+        &'a self,
+        group_name: &str,
+        active_tag: &'b str,
+    ) -> Result<BTreeMap<&'a str, (&'a Entry, &'b str)>> {
+        let base = self
+            .scope_entries(group_name, BASE_TAG)
+            .ok_or_else(|| anyhow!("No group named '{group_name}'"))?;
+        let mut target_entries = BTreeMap::new();
+        for (name, entry) in base {
+            target_entries.insert(name.as_str(), (entry, BASE_TAG));
+        }
+        if active_tag != BASE_TAG {
+            if let Some(tag_entries) = self.scope_entries(group_name, active_tag) {
+                for (name, entry) in tag_entries {
+                    target_entries.insert(name.as_str(), (entry, active_tag));
+                }
+            }
+        }
+        Ok(target_entries)
+    }
+
     pub fn decrypt_all(
         &self,
         master_dek: &[u8; crypto::KEY_LEN],
         group: Option<&str>,
         tag: Option<&str>,
+        filter_keys: Option<&[&str]>,
     ) -> Result<BTreeMap<String, DecryptedValue>> {
         let group_name = self.resolve_group_name(group)?;
         let active_tag = tag.unwrap_or(BASE_TAG);
-        let group_entry = self
-            .entries
-            .get(&group_name)
-            .ok_or_else(|| anyhow!("Group '{group_name}' not found"))?;
+        let target_entries = self.effective_entries(&group_name, active_tag)?;
 
         let base_scope_dek = crypto::derive_scope_dek(master_dek, &group_name, BASE_TAG);
         let tag_scope_dek = if active_tag != BASE_TAG {
@@ -357,28 +414,19 @@ impl Vault {
             None
         };
 
-        let mut target_entries = BTreeMap::new();
-        for (k, v) in &group_entry.base {
-            target_entries.insert(k.clone(), (v, BASE_TAG));
-        }
-        if active_tag != BASE_TAG {
-            if let Some(tag_entry) = group_entry.tags.get(active_tag) {
-                for (k, v) in &tag_entry.entries {
-                    target_entries.insert(k.clone(), (v, active_tag));
-                }
-            }
-        }
-
         let mut results = BTreeMap::new();
 
         for (name, (entry, entry_tag)) in target_entries {
+            if !matches_key_filter(name, filter_keys) {
+                continue;
+            }
             let scope_dek = if entry_tag == BASE_TAG {
                 &base_scope_dek
             } else {
                 tag_scope_dek.as_ref().unwrap()
             };
-            let entry_key = crypto::derive_entry_key(scope_dek, &name);
-            results.insert(name, entry.decrypt(&entry_key)?);
+            let entry_key = crypto::derive_entry_key(scope_dek, name);
+            results.insert(name.to_string(), entry.decrypt(&entry_key)?);
         }
 
         Ok(results)
@@ -389,36 +437,31 @@ impl Vault {
         group: Option<&str>,
         tag: Option<&str>,
         token_payload: &TokenPayload,
+        filter_keys: Option<&[&str]>,
     ) -> Result<BTreeMap<String, DecryptedValue>> {
         self.verify_integrity()?;
         let mut decrypted_map = BTreeMap::new();
         let group_name = self.resolve_group_name(group)?;
         let active_tag = tag.unwrap_or(BASE_TAG);
-
-        let group_entry = self
-            .entries
-            .get(&group_name)
-            .ok_or_else(|| anyhow!("Group '{group_name}' not found"))?;
+        let target_entries = self.effective_entries(&group_name, active_tag)?;
 
         let TokenKeyMaterial::GranularKeys(keys_map) = &token_payload.key_material;
-        let mut target_entries: BTreeMap<&String, &Entry> = BTreeMap::new();
 
-        for (var_name, entry) in &group_entry.base {
-            target_entries.insert(var_name, entry);
-        }
-        if let Some(tag_entry) = group_entry.tags.get(active_tag) {
-            for (var_name, entry) in &tag_entry.entries {
-                target_entries.insert(var_name, entry);
+        for (var_name, (entry, _)) in target_entries {
+            if !matches_key_filter(var_name, filter_keys) {
+                continue;
             }
-        }
-
-        for (var_name, entry) in target_entries {
             if let Some(derived_key_bytes) = keys_map.get(var_name) {
+                if derived_key_bytes.len() != crypto::KEY_LEN {
+                    anyhow::bail!(
+                        "Decryption failed for '{var_name}'. Token is revoked or invalid."
+                    );
+                }
                 let mut entry_key = [0u8; crypto::KEY_LEN];
                 entry_key.copy_from_slice(derived_key_bytes.as_slice());
                 match entry.decrypt(&entry_key) {
                     Ok(dec_val) => {
-                        decrypted_map.insert(var_name.clone(), dec_val);
+                        decrypted_map.insert(var_name.to_string(), dec_val);
                     }
                     Err(_) => {
                         anyhow::bail!(
@@ -556,11 +599,7 @@ impl Vault {
         let public_key = signing_key.verifying_key().to_bytes().to_vec();
         let master_dek = crypto::generate_dek();
 
-        let mut payload = [0u8; 64];
-        payload[..32].copy_from_slice(&*master_dek);
-        payload[32..].copy_from_slice(signing_key.to_bytes().as_slice());
-
-        let envelope = envelope::wrap_envelope(&payload, &recipients)?;
+        let envelope = envelope::wrap_vault_payload(&master_dek, &signing_key, &recipients)?;
 
         let mut entries = BTreeMap::new();
         if local {
@@ -652,7 +691,9 @@ impl Vault {
             .create(true)
             .truncate(true)
             .open(&lock_path)?;
-        lock_file.lock_exclusive()?;
+        lock_file.lock().with_context(|| {
+            format!("Failed to acquire write lock on '{}'", lock_path.display())
+        })?;
 
         // Drop legacy .lock file
         let legacy_lock = path.with_extension("lock");
@@ -713,7 +754,6 @@ impl Vault {
         }
 
         Ok(VaultKeys {
-            master_kek: Zeroizing::new([0u8; crypto::KEY_LEN]),
             master_dek: Zeroizing::new(master_dek),
             signing_key,
         })
@@ -739,15 +779,31 @@ impl Vault {
         for (group_name, group) in &self.entries {
             validate_scope_bindings(group_name, BASE_TAG, &group.base, None)?;
             for (tag_name, tag) in &group.tags {
-                validate_scope_bindings(
-                    group_name,
-                    tag_name,
-                    &group.base,
-                    Some(&tag.entries),
-                )?;
+                validate_scope_bindings(group_name, tag_name, &group.base, Some(&tag.entries))?;
             }
         }
         Ok(())
+    }
+
+    fn scope_bindings<'a>(
+        &'a self,
+        group_name: &str,
+        active_tag: &str,
+    ) -> BTreeMap<&'a str, Option<&'a str>> {
+        let mut bindings = BTreeMap::new();
+        if let Some(group) = self.entries.get(group_name) {
+            for (k, v) in &group.base {
+                bindings.insert(k.as_str(), v.file_env.as_deref());
+            }
+            if active_tag != BASE_TAG {
+                if let Some(t) = group.tags.get(active_tag) {
+                    for (k, v) in &t.entries {
+                        bindings.insert(k.as_str(), v.file_env.as_deref());
+                    }
+                }
+            }
+        }
+        bindings
     }
 
     // Only used when merging file secrets
@@ -806,40 +862,18 @@ impl Vault {
     ) -> Result<()> {
         let group_name = self.resolve_group_name(group)?;
         let active_tag = tag.unwrap_or(BASE_TAG);
-        let group_entry = self.entries.entry(group_name.clone()).or_default();
+        let bindings = self.scope_bindings(&group_name, active_tag);
 
-        // Check for Type Mismatch in the current scope
-        let existing_in_scope = if active_tag == BASE_TAG {
-            group_entry.base.get(name)
-        } else {
-            group_entry
-                .tags
-                .get(active_tag)
-                .and_then(|t| t.entries.get(name))
-                .or_else(|| group_entry.base.get(name))
-        };
-
-        if let Some(existing) = existing_in_scope {
-            if existing.file_env.is_some() {
-                anyhow::bail!(
-                    "'{name}' is currently a file secret, Use 'envseal remove' to delete it before setting it as a text secret"
-                );
-            }
+        if bindings
+            .get(name)
+            .is_some_and(|file_env| file_env.is_some())
+        {
+            anyhow::bail!(
+                "'{name}' is currently a file secret, Use 'envseal remove' to delete it before setting it as a text secret"
+            );
         }
 
-        let mut existing_bindings: BTreeMap<&String, Option<&String>> = BTreeMap::new();
-        for (k, v) in &group_entry.base {
-            existing_bindings.insert(k, v.file_env.as_ref());
-        }
-        if active_tag != BASE_TAG {
-            if let Some(t) = group_entry.tags.get(active_tag) {
-                for (k, v) in &t.entries {
-                    existing_bindings.insert(k, v.file_env.as_ref());
-                }
-            }
-        }
-
-        for (k, target_env) in existing_bindings {
+        for (k, target_env) in bindings {
             if let Some(t_env) = target_env {
                 if t_env == name {
                     anyhow::bail!(
@@ -861,6 +895,7 @@ impl Vault {
             file_mode: None,
         };
 
+        let group_entry = self.entries.entry(group_name).or_default();
         if active_tag == BASE_TAG {
             group_entry.base.insert(name.to_string(), entry);
         } else {
@@ -895,41 +930,19 @@ impl Vault {
         }
 
         let group_name = self.resolve_group_name(group)?;
-        let group_entry = self.entries.entry(group_name.clone()).or_default();
         let active_tag = tag.unwrap_or(BASE_TAG);
+        let bindings = self.scope_bindings(&group_name, active_tag);
 
-        // Strict collision check for both key name and target env var
-        let existing_in_scope = if active_tag == BASE_TAG {
-            group_entry.base.get(name)
-        } else {
-            group_entry
-                .tags
-                .get(active_tag)
-                .and_then(|t| t.entries.get(name))
-                .or_else(|| group_entry.base.get(name))
-        };
-
-        if let Some(existing) = existing_in_scope {
-            if existing.file_env.is_none() {
-                anyhow::bail!(
-                    "'{name}' is currently a text secret, Use 'envseal remove' to delete it before setting it as a file secret."
-                );
-            }
+        if bindings
+            .get(name)
+            .is_some_and(|file_env| file_env.is_none())
+        {
+            anyhow::bail!(
+                "'{name}' is currently a text secret, Use 'envseal remove' to delete it before setting it as a file secret."
+            );
         }
 
-        let mut existing_bindings: BTreeMap<&String, Option<&String>> = BTreeMap::new();
-        for (k, v) in &group_entry.base {
-            existing_bindings.insert(k, v.file_env.as_ref());
-        }
-        if active_tag != BASE_TAG {
-            if let Some(t) = group_entry.tags.get(active_tag) {
-                for (k, v) in &t.entries {
-                    existing_bindings.insert(k, v.file_env.as_ref());
-                }
-            }
-        }
-
-        for (k, target_env) in existing_bindings {
+        for (k, target_env) in bindings {
             if k != name {
                 if k == env_name {
                     anyhow::bail!(
@@ -956,18 +969,6 @@ impl Vault {
             );
         }
 
-        // Compress only when the result is smaller than original
-        let compressed = Zeroizing::new(zstd::stream::encode_all(original.as_slice(), 3)?);
-        let stored_bytes = if compressed.len() < original.len() {
-            compressed
-        } else {
-            original
-        };
-
-        let scope_dek = crypto::derive_scope_dek(&keys.master_dek, &group_name, active_tag);
-        let entry_key = crypto::derive_entry_key(&scope_dek, name);
-        let (nonce, ciphertext) = crypto::encrypt(&entry_key, stored_bytes.as_slice())?;
-
         let file_name = path.file_name().map(|n| n.to_string_lossy().to_string());
 
         #[cfg(unix)]
@@ -984,23 +985,16 @@ impl Vault {
         #[cfg(not(unix))]
         let file_mode = None;
 
-        let entry = Entry {
-            nonce: nonce.to_vec(),
-            ciphertext,
-            file_env: Some(env_name.to_string()),
+        self.set_file_entry_raw(
+            keys,
+            group,
+            tag,
+            name,
+            env_name,
+            original.as_slice(),
             file_name,
             file_mode,
-        };
-
-        if active_tag == BASE_TAG {
-            group_entry.base.insert(name.to_string(), entry);
-        } else {
-            let tag_entry = group_entry.tags.entry(active_tag.to_string()).or_default();
-            tag_entry.entries.insert(name.to_string(), entry);
-        }
-
-        self.seal_integrity(&keys.signing_key)?;
-        Ok(())
+        )
     }
 
     pub fn get_entry(
@@ -1011,32 +1005,12 @@ impl Vault {
         name: &str,
     ) -> Result<Zeroizing<String>> {
         let group_name = self.resolve_group_name(group)?;
-        let group_entry = self
-            .entries
-            .get(&group_name)
-            .ok_or_else(|| anyhow!("No group named '{group_name}'"))?;
         let active_tag = tag.unwrap_or(BASE_TAG);
-
-        let (entry, entry_tag) = if active_tag != BASE_TAG {
-            if let Some(t_entry) = group_entry
-                .tags
-                .get(active_tag)
-                .and_then(|t| t.entries.get(name))
-            {
-                (t_entry, active_tag)
-            } else if let Some(b_entry) = group_entry.base.get(name) {
-                (b_entry, BASE_TAG)
-            } else {
-                anyhow::bail!("No entry '{name}' found in tag '{active_tag}' or base");
-            }
-        } else {
-            (
-                group_entry.base.get(name).ok_or_else(|| {
-                    anyhow!("No entry '{name}' found in tag '{active_tag}' or base")
-                })?,
-                BASE_TAG,
-            )
-        };
+        let target_entries = self.effective_entries(&group_name, active_tag)?;
+        let (entry, entry_tag) = target_entries
+            .get(name)
+            .copied()
+            .ok_or_else(|| anyhow!("No entry '{name}' found in tag '{active_tag}' or base"))?;
 
         if entry.file_env.is_some() {
             anyhow::bail!("'{name}' is a file secret");
@@ -1044,10 +1018,10 @@ impl Vault {
 
         let scope_dek = crypto::derive_scope_dek(master_dek, &group_name, entry_tag);
         let entry_key = crypto::derive_entry_key(&scope_dek, name);
-        let pt_bytes = crypto::decrypt(&entry_key, &entry.nonce, &entry.ciphertext)?;
-        let pt = String::from_utf8(pt_bytes).map_err(|_| anyhow!("Invalid UTF-8"))?;
-
-        Ok(Zeroizing::new(pt))
+        match entry.decrypt(&entry_key)? {
+            DecryptedValue::Text(text) => Ok(text),
+            DecryptedValue::File { .. } => anyhow::bail!("'{name}' is a file secret"),
+        }
     }
 
     pub fn remove_entry(
@@ -1090,14 +1064,20 @@ impl Vault {
         } else if name_str.is_empty() {
             group_entry.tags.remove(active_tag);
         } else {
-            let tag_entry = group_entry
-                .tags
-                .get_mut(active_tag)
-                .context("Tag not found")?;
-            tag_entry
-                .entries
-                .remove(name_str)
-                .ok_or_else(|| anyhow!("No entry '{name_str}'"))?;
+            let tag_empty = {
+                let tag_entry = group_entry
+                    .tags
+                    .get_mut(active_tag)
+                    .context("Tag not found")?;
+                tag_entry
+                    .entries
+                    .remove(name_str)
+                    .ok_or_else(|| anyhow!("No entry '{name_str}'"))?;
+                tag_entry.entries.is_empty()
+            };
+            if tag_empty {
+                group_entry.tags.remove(active_tag);
+            }
         }
 
         self.seal_integrity(signing_key)?;
@@ -1112,33 +1092,25 @@ impl Vault {
         filter_keys: Option<&[String]>,
     ) -> Result<std::collections::HashMap<String, Zeroizing<Vec<u8>>>> {
         let group_name = self.resolve_group_name(group)?;
-        let group_entry = self
-            .entries
-            .get(&group_name)
-            .ok_or_else(|| anyhow!("Group '{group_name}' not found"))?;
+        let active_tag = tag.unwrap_or(BASE_TAG);
+        let target_entries = self.effective_entries(&group_name, active_tag)?;
         let mut token_keys = std::collections::HashMap::new();
         let base_scope_dek = crypto::derive_scope_dek(master_dek, &group_name, BASE_TAG);
+        let tag_scope_dek = (active_tag != BASE_TAG)
+            .then(|| crypto::derive_scope_dek(master_dek, &group_name, active_tag));
 
-        for var_name in group_entry.base.keys() {
-            if filter_keys.is_none_or(|fk| fk.is_empty() || fk.contains(var_name)) {
-                let entry_key = crypto::derive_entry_key(&base_scope_dek, var_name);
-                token_keys.insert(var_name.clone(), Zeroizing::new(entry_key.to_vec()));
+        for (var_name, (_, entry_tag)) in target_entries {
+            if filter_keys.is_some_and(|fk| !fk.is_empty() && !fk.iter().any(|key| key == var_name))
+            {
+                continue;
             }
-        }
-
-        if let Some(target_tag) = tag {
-            if target_tag != BASE_TAG {
-                if let Some(tag_entry) = group_entry.tags.get(target_tag) {
-                    let active_scope_dek =
-                        crypto::derive_scope_dek(master_dek, &group_name, target_tag);
-                    for var_name in tag_entry.entries.keys() {
-                        if filter_keys.is_none_or(|fk| fk.is_empty() || fk.contains(var_name)) {
-                            let entry_key = crypto::derive_entry_key(&active_scope_dek, var_name);
-                            token_keys.insert(var_name.clone(), Zeroizing::new(entry_key.to_vec()));
-                        }
-                    }
-                }
-            }
+            let scope_dek = if entry_tag == BASE_TAG {
+                &base_scope_dek
+            } else {
+                tag_scope_dek.as_ref().unwrap()
+            };
+            let entry_key = crypto::derive_entry_key(scope_dek, var_name);
+            token_keys.insert(var_name.to_string(), Zeroizing::new(entry_key.to_vec()));
         }
         Ok(token_keys)
     }
@@ -1162,18 +1134,20 @@ impl Vault {
 
     pub fn rotate_dek(&mut self, keys: &VaultKeys) -> Result<()> {
         let new_master_dek = crypto::generate_dek();
-        let mut payload = [0u8; 64];
-        payload[..32].copy_from_slice(&*new_master_dek);
-        payload[32..].copy_from_slice(keys.signing_key.to_bytes().as_slice());
-        self.envelope = envelope::wrap_envelope(&payload, &self.recipients)?;
+        self.envelope =
+            envelope::wrap_vault_payload(&new_master_dek, &keys.signing_key, &self.recipients)?;
 
         for (g_name, g_entry) in self.entries.iter_mut() {
             // Rotate base
             let base_scope_dek = crypto::derive_scope_dek(&new_master_dek, g_name, BASE_TAG);
+            let old_base_scope_dek = crypto::derive_scope_dek(&keys.master_dek, g_name, BASE_TAG);
             for (k, entry) in g_entry.base.iter_mut() {
-                let old_scope_dek = crypto::derive_scope_dek(&keys.master_dek, g_name, BASE_TAG);
-                let old_entry_key = crypto::derive_entry_key(&old_scope_dek, k);
-                let pt_bytes = crypto::decrypt(&old_entry_key, &entry.nonce, &entry.ciphertext)?;
+                let old_entry_key = crypto::derive_entry_key(&old_base_scope_dek, k);
+                let pt_bytes = Zeroizing::new(crypto::decrypt(
+                    &old_entry_key,
+                    &entry.nonce,
+                    &entry.ciphertext,
+                )?);
 
                 let new_entry_key = crypto::derive_entry_key(&base_scope_dek, k);
                 let (n, c) = crypto::encrypt(&new_entry_key, &pt_bytes)?;
@@ -1184,11 +1158,14 @@ impl Vault {
             // Rotate tags
             for (t_name, t_entry) in g_entry.tags.iter_mut() {
                 let tag_scope_dek = crypto::derive_scope_dek(&new_master_dek, g_name, t_name);
+                let old_tag_scope_dek = crypto::derive_scope_dek(&keys.master_dek, g_name, t_name);
                 for (k, entry) in t_entry.entries.iter_mut() {
-                    let old_scope_dek = crypto::derive_scope_dek(&keys.master_dek, g_name, t_name);
-                    let old_entry_key = crypto::derive_entry_key(&old_scope_dek, k);
-                    let pt_bytes =
-                        crypto::decrypt(&old_entry_key, &entry.nonce, &entry.ciphertext)?;
+                    let old_entry_key = crypto::derive_entry_key(&old_tag_scope_dek, k);
+                    let pt_bytes = Zeroizing::new(crypto::decrypt(
+                        &old_entry_key,
+                        &entry.nonce,
+                        &entry.ciphertext,
+                    )?);
 
                     let new_entry_key = crypto::derive_entry_key(&tag_scope_dek, k);
                     let (n, c) = crypto::encrypt(&new_entry_key, &pt_bytes)?;
@@ -1201,45 +1178,40 @@ impl Vault {
         Ok(())
     }
 
-    /// Lists secrets with rich metadata (is_file, env_name)
-    pub fn list_secrets(&self, group: Option<&str>, tag: Option<&str>) -> Result<Vec<SecretInfo>> {
+    pub fn list_groups(&self) -> Vec<String> {
+        self.entries.keys().cloned().collect()
+    }
+
+    pub fn list_tags(&self, group: Option<&str>) -> Result<Vec<String>> {
         let group_name = self.resolve_group_name(group)?;
         let group_entry = self
             .entries
             .get(&group_name)
             .ok_or_else(|| anyhow!("No group named '{group_name}'"))?;
+        let mut tags = vec![BASE_TAG.to_string()];
+        tags.extend(
+            group_entry
+                .tags
+                .iter()
+                .filter(|(_, tag)| !tag.entries.is_empty())
+                .map(|(name, _)| name.clone()),
+        );
+        Ok(tags)
+    }
+
+    /// Lists secrets with rich metadata (is_file, env_name)
+    pub fn list_secrets(&self, group: Option<&str>, tag: Option<&str>) -> Result<Vec<SecretInfo>> {
+        let group_name = self.resolve_group_name(group)?;
         let active_tag = tag.unwrap_or(BASE_TAG);
-
-        let mut secrets = BTreeMap::new();
-
-        // Base
-        for (k, v) in &group_entry.base {
-            secrets.insert(
-                k.clone(),
-                SecretInfo {
-                    name: k.clone(),
-                    is_file: v.file_env.is_some(),
-                    env_name: v.file_env.clone(),
-                },
-            );
+        let target_entries = self.effective_entries(&group_name, active_tag)?;
+        let mut secrets = Vec::with_capacity(target_entries.len());
+        for (name, (entry, _)) in target_entries {
+            secrets.push(SecretInfo {
+                name: name.to_string(),
+                is_file: entry.file_env.is_some(),
+                env_name: entry.file_env.clone(),
+            });
         }
-
-        // Tag (overrides base)
-        if active_tag != BASE_TAG {
-            if let Some(tag_entry) = group_entry.tags.get(active_tag) {
-                for (k, v) in &tag_entry.entries {
-                    secrets.insert(
-                        k.clone(),
-                        SecretInfo {
-                            name: k.clone(),
-                            is_file: v.file_env.is_some(),
-                            env_name: v.file_env.clone(),
-                        },
-                    );
-                }
-            }
-        }
-
-        Ok(secrets.into_values().collect())
+        Ok(secrets)
     }
 }

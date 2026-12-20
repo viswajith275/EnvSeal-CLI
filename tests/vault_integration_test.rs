@@ -8,7 +8,7 @@ mod vault_integration_tests {
     use envseal::utils::session::{CachedKeys, SessionManager};
     use envseal::utils::token::TokenManager;
     use envseal::utils::vault::{
-        DecryptedValue, Entry, Group, Vault, BASE_TAG, LOCAL_GROUP_NAME,
+        DecryptedValue, Entry, Group, Vault, BASE_TAG, LOCAL_GROUP_NAME, MAX_SECRET_FILE_SIZE,
     };
     use std::collections::HashMap;
     use std::env;
@@ -285,6 +285,36 @@ mod vault_integration_tests {
     }
 
     #[test]
+    fn test_list_groups_and_tags_and_prune_empty_tags() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let mut vault = Vault::load(false, None).unwrap();
+        let keys = vault.unlock(true).unwrap();
+        vault.set_entry(&keys, None, None, "BASE_KEY", "v").unwrap();
+        vault
+            .set_entry(&keys, None, Some("dev"), "DEV_KEY", "v")
+            .unwrap();
+        vault
+            .set_entry(&keys, None, Some("staging"), "STAGE_KEY", "v")
+            .unwrap();
+
+        assert_eq!(vault.list_groups(), vec!["project".to_string()]);
+        assert_eq!(
+            vault.list_tags(None).unwrap(),
+            vec!["base".to_string(), "dev".to_string(), "staging".to_string()]
+        );
+
+        vault
+            .remove_entry(&keys.signing_key, None, Some("dev"), Some("DEV_KEY"))
+            .unwrap();
+        assert_eq!(
+            vault.list_tags(None).unwrap(),
+            vec!["base".to_string(), "staging".to_string()]
+        );
+        assert!(!vault.entries["project"].tags.contains_key("dev"));
+    }
+
+    #[test]
     fn test_list_all_keys() {
         let env = TestEnv::new(".envseal");
         Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
@@ -367,6 +397,7 @@ mod vault_integration_tests {
             loaded.as_deref(),
             false,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -420,7 +451,9 @@ mod vault_integration_tests {
             .unwrap();
 
         let payload = TokenManager::verify_and_extract(&token_string, &vault.public_key).unwrap();
-        let decrypted = vault.decrypt_from_token(None, None, &payload).unwrap();
+        let decrypted = vault
+            .decrypt_from_token(None, None, &payload, None)
+            .unwrap();
         assert_eq!(decrypted.len(), 1);
         match decrypted.get("GRANTED_KEY").unwrap() {
             DecryptedValue::Text(s) => assert_eq!(s.as_str(), "access-granted"),
@@ -491,10 +524,10 @@ mod vault_integration_tests {
             )
             .unwrap();
         let payload = TokenManager::verify_and_extract(&token, &vault.public_key).unwrap();
-        assert!(vault.decrypt_from_token(None, None, &payload).is_ok());
+        assert!(vault.decrypt_from_token(None, None, &payload, None).is_ok());
 
         vault.rotate_dek(&keys).unwrap();
-        let decryption_attempt = vault.decrypt_from_token(None, None, &payload);
+        let decryption_attempt = vault.decrypt_from_token(None, None, &payload, None);
         assert!(decryption_attempt.is_err());
         assert!(decryption_attempt
             .unwrap_err()
@@ -530,6 +563,7 @@ mod vault_integration_tests {
             Some(&token_string),
             false,
             None,
+            None,
         );
         assert!(resolve_err.is_err());
         assert!(resolve_err
@@ -559,19 +593,113 @@ mod vault_integration_tests {
         let current_scope = TokenManager::verify_and_extract(&token, &vault.public_key)
             .unwrap()
             .scope;
-        let envelope_bound_scope = format!(
-            "{}_group_7:project_tag_4:base",
-            vault.master_scope()
-        );
+        let envelope_bound_scope = format!("{}_group_7:project_tag_4:base", vault.master_scope());
+        let v6_0_0_scope = format!("{}_group_7:project_tag_4:base", vault.legacy_master_scope());
+        assert_eq!(current_scope, v6_0_0_scope);
 
         vault.envelope.push_str("changed");
-        assert!(vault.token_scope_matches(None, BASE_TAG, &current_scope).unwrap());
+        assert!(vault
+            .token_scope_matches(None, BASE_TAG, &current_scope)
+            .unwrap());
         assert!(vault
             .token_scope_matches(None, BASE_TAG, &envelope_bound_scope)
             .unwrap());
         assert!(!vault
             .token_scope_matches(None, "staging", &current_scope)
             .unwrap());
+    }
+
+    #[test]
+    fn test_envelope_bound_legacy_token_resolves_end_to_end() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let mut vault = Vault::load(false, None).unwrap();
+        let keys = vault.unlock(true).unwrap();
+        vault
+            .set_entry(&keys, None, None, "LEGACY_TOKEN_KEY", "legacy-value")
+            .unwrap();
+
+        let token_keys = vault
+            .generate_token_keys(&keys.master_dek, None, None, None)
+            .unwrap();
+        let envelope_bound_scope = format!("{}_group_7:project_tag_4:base", vault.master_scope());
+        let token = TokenManager::create(
+            &keys.signing_key,
+            &envelope_bound_scope,
+            token_keys,
+            "legacy-ci",
+            Some(3600),
+            None,
+        )
+        .unwrap();
+
+        let resolved =
+            resolve::resolve_environment(&vault, None, None, Some(&token), false, None, None)
+                .unwrap();
+        assert_eq!(
+            resolved
+                .get("LEGACY_TOKEN_KEY")
+                .and_then(|value| match value {
+                    DecryptedValue::Text(text) => Some(text.as_str()),
+                    _ => None,
+                }),
+            Some("legacy-value")
+        );
+    }
+
+    #[test]
+    fn test_selective_key_filter_skips_unrequested_entries() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let mut vault = Vault::load(false, None).unwrap();
+        let keys = vault.unlock(true).unwrap();
+        vault
+            .set_entry(&keys, None, None, "GOOD_KEY", "good-value")
+            .unwrap();
+        vault
+            .set_entry(&keys, None, None, "BROKEN_KEY", "broken-value")
+            .unwrap();
+        let token = vault
+            .create_token(
+                &keys.signing_key,
+                &keys.master_dek,
+                None,
+                None,
+                "ci-agent",
+                Some(3600),
+                None,
+                None,
+            )
+            .unwrap();
+        let payload = TokenManager::verify_and_extract(&token, &vault.public_key).unwrap();
+
+        let broken = vault
+            .entries
+            .get_mut("project")
+            .unwrap()
+            .base
+            .get_mut("BROKEN_KEY")
+            .unwrap();
+        broken.ciphertext[0] ^= 0xff;
+        vault.seal_integrity(&keys.signing_key).unwrap();
+
+        let filtered = vault
+            .decrypt_all(&keys.master_dek, None, None, Some(&["GOOD_KEY"]))
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered.contains_key("GOOD_KEY"));
+        assert!(vault
+            .decrypt_all(&keys.master_dek, None, None, None)
+            .is_err());
+
+        let token_filtered = vault
+            .decrypt_from_token(None, None, &payload, Some(&["GOOD_KEY"]))
+            .unwrap();
+        assert_eq!(token_filtered.len(), 1);
+        assert!(token_filtered.contains_key("GOOD_KEY"));
+        assert!(vault
+            .decrypt_from_token(None, None, &payload, None)
+            .is_err());
     }
 
     #[test]
@@ -609,14 +737,17 @@ mod vault_integration_tests {
         let test_scope = "test_memory_session_scope";
         let dummy_dek = [0x42u8; crypto::KEY_LEN];
         let dummy_seed = [0x24u8; crypto::KEY_LEN];
-        SessionManager::cache_keys(
+        if SessionManager::cache_keys(
             test_scope,
             CachedKeys::Master {
                 dek: dummy_dek,
                 seed: dummy_seed,
             },
         )
-        .unwrap();
+        .is_err()
+        {
+            return;
+        }
 
         if let Ok(Some(active)) = SessionManager::get_active_keys(test_scope) {
             match active {
@@ -747,8 +878,15 @@ mod vault_integration_tests {
         };
 
         // When primary vault is not local, overrides must be rejected
-        let result =
-            resolve::resolve_environment(&vault, Some("personal"), None, None, true, Some(&vals));
+        let result = resolve::resolve_environment(
+            &vault,
+            Some("personal"),
+            None,
+            None,
+            true,
+            Some(&vals),
+            None,
+        );
 
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
@@ -827,7 +965,10 @@ export EXPORTED_VAR='exported value'
         assert_eq!(parsed.get("NORMAL_KEY").unwrap(), "simple_value");
         assert_eq!(parsed.get("QUOTED_KEY").unwrap(), "single quoted");
         assert_eq!(parsed.get("BASH_ESCAPED_KEY").unwrap(), "can't stop");
-        assert_eq!(parsed.get("DOUBLE_QUOTED").unwrap(), "hello \"world\" \n test");
+        assert_eq!(
+            parsed.get("DOUBLE_QUOTED").unwrap(),
+            "hello \"world\" \n test"
+        );
         assert_eq!(
             parsed.get("MULTILINE_SINGLE").unwrap(),
             "first line\nsecond line\nthird line"
@@ -943,20 +1084,187 @@ export EXPORTED_VAR='exported value'
             )
             .unwrap();
         let payload = TokenManager::verify_and_extract(&token, &vault.public_key).unwrap();
-        assert!(vault.decrypt_from_token(None, None, &payload).is_ok());
+        assert!(vault.decrypt_from_token(None, None, &payload, None).is_ok());
 
         vault.recipients.push("age1tamperedmetadata".to_string());
-        assert!(vault.decrypt_from_token(None, None, &payload).is_err());
+        assert!(vault
+            .decrypt_from_token(None, None, &payload, None)
+            .is_err());
+    }
+
+    #[test]
+    fn test_entry_decrypt_rejects_invalid_utf8() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let mut vault = Vault::load(false, None).unwrap();
+        let keys = vault.unlock(true).unwrap();
+        vault
+            .set_entry(&keys, None, None, "BAD_UTF8", "placeholder")
+            .unwrap();
+
+        let scope_dek = crypto::derive_scope_dek(&keys.master_dek, "project", BASE_TAG);
+        let entry_key = crypto::derive_entry_key(&scope_dek, "BAD_UTF8");
+        let (nonce, ciphertext) = crypto::encrypt(&entry_key, &[0xff, 0xfe, 0xfd]).unwrap();
+        let entry = vault
+            .entries
+            .get_mut("project")
+            .unwrap()
+            .base
+            .get_mut("BAD_UTF8")
+            .unwrap();
+        entry.nonce = nonce.to_vec();
+        entry.ciphertext = ciphertext;
+        vault.seal_integrity(&keys.signing_key).unwrap();
+
+        let err = vault
+            .get_entry(&keys.master_dek, None, None, "BAD_UTF8")
+            .unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"));
+    }
+
+    #[test]
+    fn test_file_secret_decrypt_rejects_oversized_payload() {
+        let scope_dek = crypto::generate_dek();
+        let entry_key = crypto::derive_entry_key(&scope_dek, "BOMB_FILE");
+        let big = vec![0u8; (MAX_SECRET_FILE_SIZE + 1) as usize];
+
+        let compressed = zstd::encode_all(big.as_slice(), 3).unwrap();
+        let (nonce, ciphertext) = crypto::encrypt(&entry_key, &compressed).unwrap();
+        let entry = Entry {
+            nonce: nonce.to_vec(),
+            ciphertext,
+            file_env: Some("BOMB_FILE".to_string()),
+            file_name: None,
+            file_mode: None,
+        };
+        let err = entry.decrypt(&entry_key).unwrap_err();
+        assert!(err.to_string().contains("maximum supported size"));
+
+        let (nonce, ciphertext) = crypto::encrypt(&entry_key, &big).unwrap();
+        let entry = Entry {
+            nonce: nonce.to_vec(),
+            ciphertext,
+            file_env: Some("BOMB_FILE".to_string()),
+            file_name: None,
+            file_mode: None,
+        };
+        let err = entry.decrypt(&entry_key).unwrap_err();
+        assert!(err.to_string().contains("maximum supported size"));
+    }
+
+    #[test]
+    fn test_token_decrypt_rejects_malformed_key_length() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let mut vault = Vault::load(false, None).unwrap();
+        let keys = vault.unlock(true).unwrap();
+        vault
+            .set_entry(&keys, None, None, "SECRET_KEY", "value")
+            .unwrap();
+
+        let mut token_keys = HashMap::new();
+        token_keys.insert("SECRET_KEY".to_string(), Zeroizing::new(vec![1u8; 8]));
+        let scope = vault.tag_scope(None, BASE_TAG).unwrap();
+        let token = TokenManager::create(
+            &keys.signing_key,
+            &scope,
+            token_keys,
+            "bad-token",
+            Some(3600),
+            None,
+        )
+        .unwrap();
+        let payload = TokenManager::verify_and_extract(&token, &vault.public_key).unwrap();
+        let err = vault
+            .decrypt_from_token(None, None, &payload, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("Token is revoked or invalid"));
+    }
+
+    #[test]
+    fn test_lock_path_appends_lock_suffix() {
+        assert_eq!(
+            Vault::lock_path(&PathBuf::from("custom.envseal")),
+            PathBuf::from("custom.envseal.lock")
+        );
+        assert_eq!(
+            Vault::lock_path(&PathBuf::from(".envseal")),
+            PathBuf::from(".envseal.lock")
+        );
+    }
+
+    #[test]
+    fn test_wait_for_child_propagates_exit_status() {
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit 7"])
+            .spawn()
+            .unwrap();
+        let status = envseal::utils::wait_for_child(&mut child).unwrap();
+        assert_eq!(status.code(), Some(7));
     }
 
     #[test]
     fn test_load_token_rejects_oversized_file() {
         let temp = tempdir().unwrap();
         let token_path = temp.path().join("oversized.token");
-        fs::write(&token_path, vec![b'a'; 16 * 1024 + 1]).unwrap();
+        fs::write(
+            &token_path,
+            vec![b'a'; resolve::MAX_TOKEN_INPUT_SIZE as usize + 1],
+        )
+        .unwrap();
 
         let err = resolve::load_token(Some(token_path.to_str().unwrap())).unwrap_err();
         assert!(err.to_string().contains("maximum supported size"));
+    }
+
+    #[test]
+    fn test_load_token_accepts_large_valid_token() {
+        let temp = tempdir().unwrap();
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&crypto::generate_dek());
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut keys = HashMap::new();
+        for i in 0..600 {
+            let mut material = [0u8; 32];
+            for byte in &mut material {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            keys.insert(
+                format!("LARGE_TOKEN_KEY_{i:04}"),
+                Zeroizing::new(material.to_vec()),
+            );
+        }
+        let token = TokenManager::create(
+            &signing_key,
+            "test_scope",
+            keys,
+            "large-token-test",
+            Some(3600),
+            None,
+        )
+        .unwrap();
+        assert!(token.len() > 16 * 1024);
+        assert!(token.len() as u64 <= resolve::MAX_TOKEN_INPUT_SIZE);
+
+        let token_path = temp.path().join("large.token");
+        fs::write(&token_path, &token).unwrap();
+        let loaded = resolve::load_token(Some(token_path.to_str().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, token);
+
+        let payload =
+            TokenManager::verify_and_extract(&loaded, &signing_key.verifying_key().to_bytes())
+                .unwrap();
+        assert_eq!(payload.scope, "test_scope");
     }
 
     #[test]

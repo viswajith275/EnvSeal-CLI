@@ -54,7 +54,9 @@ pub fn cmd_set(
         rpassword::prompt_password(format!("value for {key}: "))?
     } else {
         let mut buf = String::new();
-        stdin().take(MAX_STDIN_BUF_SIZE + 1).read_to_string(&mut buf)?;
+        stdin()
+            .take(MAX_STDIN_BUF_SIZE + 1)
+            .read_to_string(&mut buf)?;
         if buf.len() as u64 > MAX_STDIN_BUF_SIZE {
             anyhow::bail!(
                 "Text exceeds the maximum supported size of {} KB",

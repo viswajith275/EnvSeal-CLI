@@ -1,7 +1,5 @@
 use crate::cli::MergeStrategy;
-use crate::utils::vault::{
-    DecryptedValue, Entry, Vault, BASE_TAG, LOCAL_GROUP_NAME, MAX_VAULT_SIZE,
-};
+use crate::utils::vault::{DecryptedValue, Vault, BASE_TAG, LOCAL_GROUP_NAME, MAX_VAULT_SIZE};
 use crate::utils::{crypto, read_bytes_limited, unlock};
 use anyhow::{anyhow, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -190,11 +188,7 @@ pub fn cmd_merge(
             }
         }
     };
-    let result_keys = if use_theirs {
-        &theirs_keys
-    } else {
-        &ours_keys
-    };
+    let result_keys = if use_theirs { &theirs_keys } else { &ours_keys };
 
     let mut result_vault = if use_theirs {
         theirs_vault.clone()
@@ -276,12 +270,9 @@ pub fn cmd_merge(
                 GroupAction::UseOurs => {
                     all_keys.extend(ours_entries.keys().chain(result_entries.keys()).cloned())
                 }
-                GroupAction::UseTheirs => all_keys.extend(
-                    theirs_entries
-                        .keys()
-                        .chain(result_entries.keys())
-                        .cloned(),
-                ),
+                GroupAction::UseTheirs => {
+                    all_keys.extend(theirs_entries.keys().chain(result_entries.keys()).cloned())
+                }
                 GroupAction::Merge => all_keys.extend(
                     base_entries
                         .keys()
@@ -411,19 +402,10 @@ fn fetch_scope_map(
     master_dek: &[u8; crypto::KEY_LEN],
 ) -> Result<BTreeMap<String, DecryptedValue>> {
     let mut map = BTreeMap::new();
-    let Some(group) = vault.entries.get(group_name) else {
+    let scope_tag = tag.unwrap_or(BASE_TAG);
+    let Some(entries) = vault.scope_entries(group_name, scope_tag) else {
         return Ok(map);
     };
-
-    let entries: &BTreeMap<String, Entry> = match tag {
-        None => &group.base,
-        Some(t) => match group.tags.get(t) {
-            Some(tag_struct) => &tag_struct.entries,
-            None => return Ok(map),
-        },
-    };
-
-    let scope_tag = tag.unwrap_or(BASE_TAG);
     let scope_dek = crypto::derive_scope_dek(master_dek, group_name, scope_tag);
 
     for (k, entry) in entries {

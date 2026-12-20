@@ -1,6 +1,6 @@
 [package]
 name = "envseal"
-version = "6.3.0"
+version = "6.3.1"
 edition = "2021"
 
 [dependencies]
@@ -12,7 +12,6 @@ rpassword = "7"
 directories = "6.0.0"
 anyhow = "1"
 base64 = "0.22.1"
-fs2 = "0.4.3"
 zstd = "0.13.3"
 keyring = "4.1.6"
 
@@ -27,11 +26,9 @@ tempfile = "3"
 hex = "0.4.3"
 toml = "1.1.5"
 age = { version = "0.12.1", features = ["armor", "cli-common", "ssh"] }
-regex = "1.13.1"
 ctrlc = { version = "3", features = ["termination"] }
 
 [dev-dependencies]
-serial_test = "3"
 assert_cmd = "2.0"
 predicates = "3.1"
 

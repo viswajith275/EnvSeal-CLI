@@ -30,6 +30,7 @@ pub fn cmd_get(
         token_str.as_deref(),
         allow_env,
         None,
+        Some(&[key]),
     )?;
 
     match decrypted_envs.remove(key) {

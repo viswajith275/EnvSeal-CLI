@@ -1,10 +1,13 @@
 use age::secrecy::ExposeSecret;
 use anyhow::{anyhow, Context, Result};
 use directories::ProjectDirs;
+use ed25519_dalek::SigningKey;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
+
+use super::crypto::KEY_LEN;
 
 fn home_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
@@ -153,6 +156,17 @@ pub fn unwrap_envelope(
     let mut decrypted = [0u8; 64];
     reader.read_exact(&mut decrypted)?;
     Ok(Zeroizing::new(decrypted))
+}
+
+pub fn wrap_vault_payload(
+    master_dek: &[u8; KEY_LEN],
+    signing_key: &SigningKey,
+    recipients: &[String],
+) -> Result<String> {
+    let mut payload = [0u8; 64];
+    payload[..32].copy_from_slice(master_dek);
+    payload[32..].copy_from_slice(signing_key.to_bytes().as_slice());
+    wrap_envelope(&payload, recipients)
 }
 
 pub fn wrap_envelope(payload: &[u8; 64], recipient_strings: &[String]) -> Result<String> {

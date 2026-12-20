@@ -24,32 +24,18 @@ pub fn cmd_edit(
     let group_name = vault.resolve_group_name(group)?;
     let active_tag = tag.unwrap_or(BASE_TAG);
 
-    let (existing_text_keys, file_secrets): (Vec<String>, Vec<(String, String)>) =
-        if let Some(g) = vault.entries.get(&group_name) {
-            let mut text_k = Vec::new();
-            let mut file_k = BTreeMap::new();
-            for (k, entry) in &g.base {
-                if let Some(ref env_name) = entry.file_env {
-                    file_k.insert(k.clone(), env_name.clone());
-                } else if active_tag == BASE_TAG {
-                    text_k.push(k.clone());
-                }
+    let (existing_text_keys, file_secrets): (Vec<String>, Vec<(String, String)>) = {
+        let mut text_k = Vec::new();
+        let mut file_k = BTreeMap::new();
+        for (name, (entry, entry_tag)) in vault.effective_entries(&group_name, active_tag)? {
+            if let Some(ref env_name) = entry.file_env {
+                file_k.insert(name.to_string(), env_name.clone());
+            } else if entry_tag == active_tag {
+                text_k.push(name.to_string());
             }
-            if active_tag != BASE_TAG {
-                if let Some(t) = g.tags.get(active_tag) {
-                    for (k, entry) in &t.entries {
-                        if let Some(ref env_name) = entry.file_env {
-                            file_k.insert(k.clone(), env_name.clone());
-                        } else {
-                            text_k.push(k.clone());
-                        }
-                    }
-                }
-            }
-            (text_k, file_k.into_iter().collect())
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        }
+        (text_k, file_k.into_iter().collect())
+    };
 
     // Initial buffer
     let mut initial_content = String::new();
@@ -135,9 +121,7 @@ pub fn cmd_edit(
     };
 
     let mut editor = Command::new(&parts[0]);
-    editor
-        .args(&parts[1..])
-        .arg(temp.0.path());
+    editor.args(&parts[1..]).arg(temp.0.path());
     let mut child = editor
         .spawn()
         .with_context(|| format!("Failed to run editor '{editor_var}' !!"))?;
@@ -149,8 +133,7 @@ pub fn cmd_edit(
     }
 
     let file = File::open(temp.0.path())?;
-    let updated_content =
-        read_string_limited(file, MAX_VAULT_SIZE, "Edited vault content")?;
+    let updated_content = read_string_limited(file, MAX_VAULT_SIZE, "Edited vault content")?;
     drop(temp);
 
     if updated_content == initial_content {
@@ -210,6 +193,15 @@ pub fn cmd_edit(
                 .entries
                 .insert(key, entry);
         }
+    }
+
+    if active_tag != BASE_TAG
+        && group_entry
+            .tags
+            .get(active_tag)
+            .is_some_and(|t| t.entries.is_empty())
+    {
+        group_entry.tags.remove(active_tag);
     }
 
     vault.seal_integrity(&master_keys.signing_key)?;

@@ -8,7 +8,7 @@ use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
-const MAX_TOKEN_PAYLOAD_SIZE: u64 = 4 * 1024 * 1024; // 4 MB
+pub const MAX_TOKEN_PAYLOAD_SIZE: u64 = 4 * 1024 * 1024; // 4 MB
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum TokenKeyMaterial {

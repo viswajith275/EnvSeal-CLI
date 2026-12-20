@@ -465,7 +465,7 @@ For a typical student or small-team codebase, the trade-off is easy: you're givi
 | `get`       | `envseal get [-g GROUP] [-t TAG] [--token TOK] [-o PATH] KEY`      | Print one decrypted value, or write a sealed file back to disk. |
 | `run`       | `envseal run [-g GROUP] [-t TAG] [--token TOK] [--clear] [--override K1,K2 \| --with-global] -- CMD` | Run a command with secrets injected (alias: `exec`). |
 | `load`      | `envseal load [-g GROUP] [-t TAG] [--token TOK] [--override K1,K2 \| --with-global] [KEYS...]` | Print shell export statements for `eval`.              |
-| `list`      | `envseal list [-g GROUP] [-t TAG]`                                 | List key names without revealing values (alias: `ls`). |
+| `list`      | `envseal list [-g GROUP] [-t TAG] [--groups \| --tags]`            | List key names, groups, or tags without revealing values (alias: `ls`). |
 | `link`      | `envseal link GROUP`                                               | Bind a global vault group to the current directory.    |
 | `remove`    | `envseal remove [-g GROUP] [-t TAG] [--force] [KEY]`               | Delete a key, tag, or group (alias: `rm`).             |
 | `clear`     | `envseal clear`                                                    | Wipe cached master keys from the OS keyring session.   |

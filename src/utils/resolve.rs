@@ -1,6 +1,6 @@
 use crate::utils::vault::DecryptedValue;
 
-use super::token::TokenManager;
+use super::token::{TokenManager, MAX_TOKEN_PAYLOAD_SIZE};
 use super::unlock;
 use super::vault::{Vault, BASE_TAG};
 use crate::utils::read_string_limited;
@@ -10,15 +10,12 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-const MAX_TOKEN_INPUT_SIZE: u64 = 16 * 1024;
+// Base64 expands the payload by 4/3; keep headroom for the prefix, signature, and whitespace.
+pub const MAX_TOKEN_INPUT_SIZE: u64 = MAX_TOKEN_PAYLOAD_SIZE * 2;
 
 fn load_token_file(path: &str) -> Result<String> {
     let file = fs::File::open(path)?;
-    let content = read_string_limited(
-        file,
-        MAX_TOKEN_INPUT_SIZE,
-        &format!("Token file '{path}'"),
-    )?;
+    let content = read_string_limited(file, MAX_TOKEN_INPUT_SIZE, &format!("Token file '{path}'"))?;
     Ok(content.trim().to_string())
 }
 
@@ -68,6 +65,11 @@ pub fn auto_tag(vault: &Vault, group: Option<&str>, tag: Option<&str>) -> Option
     if tag.is_some() {
         return tag.map(str::to_string);
     }
+    let grp = vault.resolve_group_name(group).ok()?;
+    let group_entry = vault.entries.get(&grp)?;
+    if group_entry.tags.is_empty() {
+        return None;
+    }
     let out = std::process::Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
@@ -76,12 +78,10 @@ pub fn auto_tag(vault: &Vault, group: Option<&str>, tag: Option<&str>) -> Option
         return None;
     }
     let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let grp = vault.resolve_group_name(group).ok()?;
-    vault
-        .entries
-        .get(&grp)?
+    group_entry
         .tags
-        .contains_key(&branch)
+        .get(&branch)
+        .is_some_and(|tag| !tag.entries.is_empty())
         .then_some(branch)
 }
 
@@ -93,6 +93,7 @@ pub fn resolve_environment(
     token: Option<&str>,
     allow_env: bool,
     overrides: Option<&OverrideVals>,
+    filter_keys: Option<&[&str]>,
 ) -> Result<BTreeMap<String, DecryptedValue>> {
     let is_override_active = overrides.is_some_and(|o| o.is_active());
 
@@ -103,7 +104,6 @@ pub fn resolve_environment(
     }
 
     let mut decrypted_envs = if let Some(token_str) = token {
-        vault.verify_integrity()?;
         let payload = TokenManager::verify_and_extract(token_str, &vault.public_key)?;
         let active_tag = tag.unwrap_or(BASE_TAG);
         let expected_scope = vault.tag_scope(group, active_tag)?;
@@ -114,11 +114,16 @@ pub fn resolve_environment(
                 expected_scope
             );
         }
-        vault.decrypt_from_token(group, tag, &payload)?
+        vault.decrypt_from_token(group, tag, &payload, filter_keys)?
     } else {
         let active_tag = tag.unwrap_or(BASE_TAG);
         let master_keys = unlock::sudo_unlock(vault, None, allow_env)?;
-        vault.decrypt_all(&master_keys.master_dek, group, Some(active_tag))?
+        vault.decrypt_all(
+            &master_keys.master_dek,
+            group,
+            Some(active_tag),
+            filter_keys,
+        )?
     };
 
     if let Some(vals) = overrides {
@@ -147,10 +152,18 @@ fn apply_global_overrides(
     let target_tag = vals.global_tag.unwrap_or(BASE_TAG);
     let master_keys = unlock::sudo_unlock(&global_vault, Some("global overrides"), allow_env)?;
 
+    let requested_keys: Vec<&str> = vals
+        .keys
+        .iter()
+        .map(|key| key.trim())
+        .filter(|key| !key.is_empty())
+        .collect();
+    let filter_keys = (!vals.with_global).then_some(requested_keys.as_slice());
     let mut available_globals = global_vault.decrypt_all(
         &master_keys.master_dek,
         Some(&target_group),
         Some(target_tag),
+        filter_keys,
     )?;
     let mut override_count = 0;
 

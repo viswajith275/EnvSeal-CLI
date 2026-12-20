@@ -1,17 +1,22 @@
 use crate::utils::{envelope, session::SessionManager, vault::Vault};
 use anyhow::Context;
 use anyhow::{anyhow, Result};
-use regex::Regex;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::LazyLock;
-
-static GITHUB_USER_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9]+(-[a-zA-Z0-9]+)*$").unwrap());
 
 fn is_valid_github_username(username: &str) -> bool {
-    (1..=39).contains(&username.len()) && GITHUB_USER_REGEX.is_match(username)
+    (1..=39).contains(&username.len())
+        && !username.starts_with('-')
+        && !username.ends_with('-')
+        && !username.contains("--")
+        && username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+fn recipient_key(raw: &str) -> &str {
+    raw.split('#').next().unwrap_or(raw).trim()
 }
 
 // caps stdin and file inputs at 64KB, update if needed
@@ -79,10 +84,17 @@ pub fn cmd_add(target: &str, global: bool, pref: Option<&str>, allow_env: bool) 
         return Err(anyhow!("No valid Age or SSH public keys found in input!!"));
     }
 
-    let to_add: Vec<String> = incoming
-        .into_iter()
-        .filter(|key| !vault.recipients.contains(key))
-        .collect();
+    let mut to_add = Vec::new();
+    for key in incoming {
+        if !to_add.contains(&key)
+            && !vault
+                .recipients
+                .iter()
+                .any(|existing| recipient_key(existing) == key)
+        {
+            to_add.push(key);
+        }
+    }
 
     if to_add.is_empty() {
         eprintln!("Recipient(s) already present in vault.");
@@ -95,11 +107,8 @@ pub fn cmd_add(target: &str, global: bool, pref: Option<&str>, allow_env: bool) 
     let added = to_add.len();
     vault.recipients.extend(to_add);
 
-    let mut payload = [0u8; 64];
-    payload[..32].copy_from_slice(&*keys.master_dek);
-    payload[32..].copy_from_slice(keys.signing_key.to_bytes().as_slice());
-
-    vault.envelope = envelope::wrap_envelope(&payload, &vault.recipients)?;
+    vault.envelope =
+        envelope::wrap_vault_payload(&keys.master_dek, &keys.signing_key, &vault.recipients)?;
     vault.seal_integrity(&keys.signing_key)?;
     vault.save()?;
 
@@ -163,10 +172,8 @@ pub fn cmd_remove(target: &str, global: bool, pref: Option<&str>, allow_env: boo
     let old_scope = vault.master_scope();
     let removed = vault.recipients.remove(target_idx);
 
-    let mut payload = [0u8; 64];
-    payload[..32].copy_from_slice(&*keys.master_dek);
-    payload[32..].copy_from_slice(keys.signing_key.to_bytes().as_slice());
-    vault.envelope = envelope::wrap_envelope(&payload, &vault.recipients)?;
+    vault.envelope =
+        envelope::wrap_vault_payload(&keys.master_dek, &keys.signing_key, &vault.recipients)?;
     vault.seal_integrity(&keys.signing_key)?;
     vault.save()?;
     SessionManager::clear_session_or_warn(&old_scope);
