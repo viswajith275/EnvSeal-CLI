@@ -1,5 +1,5 @@
 use crate::utils::envelope;
-use crate::utils::git::sync_repo_git_conf;
+use crate::utils::git::{is_git_repo, sync_repo_git_conf};
 use crate::utils::vault::Vault;
 use anyhow::Result;
 
@@ -47,7 +47,7 @@ pub fn cmd_init(
         target_recipient
     );
 
-    if !global {
+    if !global && (init_git || is_git_repo()) {
         // Warn git setup prblms
         if let Err(e) = sync_repo_git_conf(init_git) {
             eprintln!("[git] warning: {e:#}");

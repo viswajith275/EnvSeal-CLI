@@ -1,6 +1,5 @@
-use crate::utils::{unlock, vault::Vault};
+use crate::utils::{open_secret_output, unlock, vault::Vault};
 use anyhow::{Context, Result};
-use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -33,24 +32,8 @@ pub fn cmd_token(
     )?;
 
     if let Some(path) = out_file {
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-
-        let mut file = options
-            .open(path)
-            .with_context(|| format!("Failed to open token output file '{}'", path.display()))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-        }
+        let mut file =
+            open_secret_output(path, vault.file_path.as_deref(), 0o600, "token output file")?;
 
         file.write_all(token_string.as_bytes())
             .with_context(|| format!("Failed to write token to '{}'", path.display()))?;

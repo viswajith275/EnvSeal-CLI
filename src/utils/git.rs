@@ -227,17 +227,6 @@ pub fn sync_repo_git_conf(init_git: bool) -> Result<()> {
     Ok(())
 }
 
-/// Auto-configures git drivers if running inside a repo where they haven't been set up yet.
-pub fn auto_sync_repo_git_conf() -> Result<()> {
-    if let Some(repo_root) = find_repo_root() {
-        let output = Command::new("git")
-            .current_dir(&repo_root)
-            .args(["config", "--local", "merge.envseal.driver"])
-            .output()?;
-
-        if !output.status.success() || output.stdout.is_empty() {
-            sync_repo_git_conf(false)?;
-        }
-    }
-    Ok(())
+pub fn is_git_repo() -> bool {
+    find_repo_root().is_some()
 }

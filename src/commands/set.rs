@@ -22,7 +22,7 @@ pub fn cmd_set(
             "Invalid environment variable name '{key}'. Keys must start with a letter or underscore and contain only alphanumeric characters and underscores."
         );
     }
-    let mut vault = Vault::load(global, pref)?;
+    let (mut vault, _lock) = Vault::load_for_update(global, pref)?;
     let master_keys = unlock::sudo_unlock(&vault, Some("set"), allow_env)?;
 
     if let Some(file_path) = file {
@@ -36,8 +36,9 @@ pub fn cmd_set(
         }
 
         vault.set_file_entry(&master_keys, group, tag, key, env_name, file_path)?;
+        vault.validate_bindings()?;
 
-        vault.save()?;
+        vault.save_unlocked()?;
 
         let group_name = vault.resolve_group_name(group)?;
         let location = if vault.is_local() { "local" } else { "global" };
@@ -57,16 +58,18 @@ pub fn cmd_set(
         stdin()
             .take(MAX_STDIN_BUF_SIZE + 1)
             .read_to_string(&mut buf)?;
-        if buf.len() as u64 > MAX_STDIN_BUF_SIZE {
+        let trimmed = buf.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.len() as u64 > MAX_STDIN_BUF_SIZE {
             anyhow::bail!(
                 "Text exceeds the maximum supported size of {} KB",
                 MAX_STDIN_BUF_SIZE / 1024
             );
         }
-        buf.trim_end_matches(&['\r', '\n'][..]).to_string()
+        trimmed.to_string()
     });
     vault.set_entry(&master_keys, group, tag, key, &secret)?;
-    vault.save()?;
+    vault.validate_bindings()?;
+    vault.save_unlocked()?;
 
     let group_name = vault.resolve_group_name(group)?;
     let location = if vault.is_local() { "local" } else { "global" };

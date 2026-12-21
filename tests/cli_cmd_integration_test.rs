@@ -579,8 +579,230 @@ fn test_cli_edit_prunes_empty_tag() {
         .args(["list", "--tags"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("base"))
+        .stdout(predicate::str::contains("base").not())
         .stdout(predicate::str::contains("dev").not());
+}
+
+#[cfg(unix)]
+fn write_edit_script(harness: &OverlayTestHarness, name: &str, body: &str) -> PathBuf {
+    let path = harness.local_dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_edit_creates_missing_tag_and_group_only_when_nonempty() {
+    let harness = OverlayTestHarness::new();
+    harness
+        .cmd()
+        .args(["init", "-l", "-r", &harness.recipient_pub])
+        .assert()
+        .success();
+    harness
+        .cmd()
+        .args(["set", "BASE_KEY"])
+        .write_stdin("base_val")
+        .assert()
+        .success();
+
+    let empty_editor = write_edit_script(
+        &harness,
+        "empty_editor.sh",
+        "grep '^#' \"$1\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"",
+    );
+    harness
+        .cmd()
+        .env("EDITOR", empty_editor.to_str().unwrap())
+        .args(["edit", "-t", "ghost_tag"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("No changes made"));
+    harness
+        .cmd()
+        .args(["list", "--tags"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("base"))
+        .stdout(predicate::str::contains("ghost_tag").not());
+
+    let append_editor = write_edit_script(
+        &harness,
+        "append_editor.sh",
+        "printf 'NEW_TAG_KEY=tagged\\n' >> \"$1\"",
+    );
+    harness
+        .cmd()
+        .env("EDITOR", append_editor.to_str().unwrap())
+        .args(["edit", "-t", "newtag"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("vault updated successfully"));
+    harness
+        .cmd()
+        .args(["list", "--tags"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("newtag"));
+    harness
+        .cmd()
+        .args(["get", "-t", "newtag", "NEW_TAG_KEY"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("NEW_TAG_KEY: tagged"));
+    harness
+        .cmd()
+        .args(["get", "BASE_KEY"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("BASE_KEY: base_val"));
+
+    harness
+        .cmd()
+        .args(["init", "-G", "-r", &harness.recipient_pub])
+        .assert()
+        .success();
+    harness
+        .cmd()
+        .env("EDITOR", empty_editor.to_str().unwrap())
+        .args(["edit", "-G", "-g", "ghost_group"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("No changes made"));
+    harness
+        .cmd()
+        .args(["list", "-G", "--groups"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ghost_group").not());
+
+    let global_editor = write_edit_script(
+        &harness,
+        "global_editor.sh",
+        "printf 'GLOBAL_KEY=global_val\\n' >> \"$1\"",
+    );
+    harness
+        .cmd()
+        .env("EDITOR", global_editor.to_str().unwrap())
+        .args(["edit", "-G", "-g", "newgroup"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("vault updated successfully"));
+    harness
+        .cmd()
+        .args(["list", "-G", "--groups"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("newgroup"));
+    harness
+        .cmd()
+        .args(["get", "-G", "-g", "newgroup", "GLOBAL_KEY"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GLOBAL_KEY: global_val"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_edit_prunes_emptied_global_group() {
+    let harness = OverlayTestHarness::new();
+    harness
+        .cmd()
+        .args(["init", "-G", "-r", &harness.recipient_pub])
+        .assert()
+        .success();
+    harness
+        .cmd()
+        .args(["set", "-G", "-g", "tempgroup", "KEY"])
+        .write_stdin("value")
+        .assert()
+        .success();
+
+    let empty_editor = write_edit_script(
+        &harness,
+        "empty_editor.sh",
+        "grep '^#' \"$1\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"",
+    );
+    harness
+        .cmd()
+        .env("EDITOR", empty_editor.to_str().unwrap())
+        .args(["edit", "-G", "-g", "tempgroup"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("vault updated successfully"));
+    harness
+        .cmd()
+        .args(["list", "-G", "--groups"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("tempgroup").not());
+    harness
+        .cmd()
+        .args(["get", "-G", "-g", "tempgroup", "KEY"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("No group named 'tempgroup'"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_edit_missing_tag_respects_base_file_secret_bindings() {
+    let harness = OverlayTestHarness::new();
+    harness
+        .cmd()
+        .args(["init", "-l", "-r", &harness.recipient_pub])
+        .assert()
+        .success();
+    let cert = harness.local_dir.join("cert.pem");
+    fs::write(&cert, b"CERT").unwrap();
+    harness
+        .cmd()
+        .args([
+            "set",
+            "CERT",
+            "--file",
+            cert.to_str().unwrap(),
+            "--env-var",
+            "CERT_PATH",
+        ])
+        .assert()
+        .success();
+
+    let collision_editor = write_edit_script(
+        &harness,
+        "collision_editor.sh",
+        "printf 'CERT_PATH=oops\\n' >> \"$1\"",
+    );
+    harness
+        .cmd()
+        .env("EDITOR", collision_editor.to_str().unwrap())
+        .args(["edit", "-t", "newtag"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Collision"));
+    harness
+        .cmd()
+        .args(["list", "--tags"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("newtag").not());
+
+    let good_editor =
+        write_edit_script(&harness, "good_editor.sh", "printf 'GOOD=yes\\n' >> \"$1\"");
+    harness
+        .cmd()
+        .env("EDITOR", good_editor.to_str().unwrap())
+        .args(["edit", "-t", "newtag"])
+        .assert()
+        .success();
+    harness
+        .cmd()
+        .args(["get", "-t", "newtag", "GOOD"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOOD: yes"));
 }
 
 #[test]
@@ -1157,7 +1379,7 @@ fn test_cli_global_tag_resolution_with_base_fallback() {
 }
 
 #[test]
-fn test_cli_missing_override_key_warns_and_continues() {
+fn test_cli_missing_override_key_fails() {
     let harness = OverlayTestHarness::new();
     harness.bootstrap_dual_vaults();
 
@@ -1180,15 +1402,12 @@ fn test_cli_missing_override_key_warns_and_continues() {
         ])
         .args(&args)
         .assert()
-        .success()
-        // Warns on stderr
+        .failure()
         .stderr(predicate::str::contains(
-            "Warning: Override key 'NON_EXISTENT_SECRET' was not found",
+            "Override key(s) not found in global vault",
         ))
-        // Continues execution normally
-        .stdout(predicate::str::contains(
-            "DB=postgres://shared-cluster:5432/main",
-        ));
+        .stderr(predicate::str::contains("NON_EXISTENT_SECRET"))
+        .stdout(predicate::str::contains("DB=").not());
 }
 
 #[test]
@@ -1244,6 +1463,23 @@ fn test_cli_load_and_export_with_overrides() {
         .stdout(predicate::str::contains(
             "export DATABASE_URL='postgres://shared-cluster:5432/main'",
         ));
+
+    harness
+        .cmd()
+        .args([
+            "load",
+            "--override",
+            " AWS_ACCESS_KEY_ID ,AWS_ACCESS_KEY_ID ",
+            "--global-group",
+            "personal",
+        ])
+        .env("SHELL", "/bin/bash")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "export AWS_ACCESS_KEY_ID='AKIA_MY_PERSONAL_SANDBOX_KEY'",
+        ))
+        .stderr(predicate::str::contains("Applied 1 override variable(s)"));
 
     // 2. Test 'export' command file output
     let export_file = harness.local_dir.join("personal_merged.env");
@@ -1922,4 +2158,218 @@ fn test_cli_merge_rejects_oversized_vault_file() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("maximum supported size"));
+}
+
+#[test]
+fn test_cli_unknown_profile_tag_and_group_are_errors() {
+    let harness = OverlayTestHarness::new();
+    harness.bootstrap_dual_vaults();
+
+    harness
+        .cmd()
+        .args(["get", "-e", "prod", "PROJECT_NAME"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "No vault found for profile 'prod'",
+        ));
+
+    harness
+        .cmd()
+        .args(["get", "-t", "nope", "PROJECT_NAME"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Tag 'nope' not found in group 'project'",
+        ));
+
+    harness
+        .cmd()
+        .args([
+            "get",
+            "-G",
+            "-g",
+            "personal",
+            "-t",
+            "nope",
+            "AWS_ACCESS_KEY_ID",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Tag 'nope' not found in group 'personal'",
+        ));
+
+    harness
+        .cmd()
+        .args(["get", "-G", "-g", "nope", "AWS_ACCESS_KEY_ID"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("No group named 'nope'"));
+}
+
+#[test]
+fn test_cli_parallel_sets_do_not_lose_updates() {
+    use std::io::Write as _;
+    use std::process::{Command as StdCommand, Stdio};
+
+    let harness = OverlayTestHarness::new();
+    harness
+        .cmd()
+        .args(["init", "-l", "-r", &harness.recipient_pub])
+        .assert()
+        .success();
+
+    let mut children = Vec::new();
+    for i in 0..8 {
+        let key = format!("PARALLEL_KEY_{i}");
+        let val = format!("parallel-value-{i}");
+        let mut cmd = StdCommand::new(env!("CARGO_BIN_EXE_envseal"));
+        cmd.current_dir(&harness.local_dir);
+        cmd.env_remove("ENVSEAL_TEST_PATH");
+        cmd.env_remove("ENVSEAL_TOKEN");
+        cmd.env("ENVSEAL_IDENTITY", &harness.identity_sec);
+        cmd.env("XDG_CONFIG_HOME", &harness.config_dir);
+        cmd.env("HOME", &harness.config_dir);
+        cmd.env("USERPROFILE", &harness.config_dir);
+        cmd.env("APPDATA", &harness.config_dir);
+        cmd.arg("set").arg(&key);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let child = cmd.spawn().expect("spawn envseal set");
+        children.push((child, key, val));
+    }
+
+    for (child, _, val) in &mut children {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(val.as_bytes()).expect("write stdin");
+        }
+    }
+
+    for (child, key, _) in children {
+        let out = child.wait_with_output().expect("wait envseal set");
+        assert!(
+            out.status.success(),
+            "set {key} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    for i in 0..8 {
+        let key = format!("PARALLEL_KEY_{i}");
+        let val = format!("parallel-value-{i}");
+        harness
+            .cmd()
+            .args(["get", &key])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!("{key}: {val}")));
+    }
+}
+
+#[test]
+fn test_cli_init_local_non_git_does_not_warn() {
+    let harness = OverlayTestHarness::new();
+    harness
+        .cmd()
+        .args(["init", "-l", "-r", &harness.recipient_pub])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("[git] warning").not());
+    assert!(!harness.local_dir.join(".gitattributes").exists());
+}
+
+#[test]
+fn test_cli_run_does_not_modify_git_repo() {
+    let harness = OverlayTestHarness::new();
+    harness
+        .cmd()
+        .args(["init", "-l", "-r", &harness.recipient_pub])
+        .assert()
+        .success();
+    harness
+        .cmd()
+        .args(["set", "APP_SECRET"])
+        .write_stdin("run-value")
+        .assert()
+        .success();
+
+    let status = std::process::Command::new("git")
+        .arg("init")
+        .current_dir(&harness.local_dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("git init");
+    assert!(status.success());
+
+    #[cfg(unix)]
+    let (prog, args) = ("sh", vec!["-c", "echo APP=$APP_SECRET"]);
+    #[cfg(windows)]
+    let (prog, args) = ("cmd.exe", vec!["/C", "echo APP=%APP_SECRET%"]);
+    let output = harness
+        .cmd()
+        .args(["run", "--", prog])
+        .args(&args)
+        .output()
+        .expect("run envseal");
+    assert!(
+        output.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("APP=run-value"));
+
+    assert!(!harness.local_dir.join(".gitattributes").exists());
+    assert!(!harness.local_dir.join(".gitignore").exists());
+    assert!(!harness
+        .local_dir
+        .join(".git")
+        .join("hooks")
+        .join("pre-commit")
+        .exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_identity_file_is_protected_and_tightened() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = OverlayTestHarness::new();
+    let output = harness
+        .cmd()
+        .args(["recipient", "id"])
+        .output()
+        .expect("recipient id");
+    assert!(
+        output.status.success(),
+        "recipient id failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let pubkey = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let id_path = find_file_recursive(&harness.config_dir, "identity.txt")
+        .expect("identity.txt was not generated");
+
+    fs::set_permissions(&id_path, fs::Permissions::from_mode(0o644)).unwrap();
+    harness
+        .cmd()
+        .args(["recipient", "id"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&pubkey));
+    let mode = fs::metadata(&id_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    fs::write(&id_path, "not a valid age identity\n").unwrap();
+    harness
+        .cmd()
+        .args(["recipient", "id"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("refusing to overwrite"));
+    assert_eq!(
+        fs::read_to_string(&id_path).unwrap(),
+        "not a valid age identity\n"
+    );
 }

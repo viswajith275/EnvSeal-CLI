@@ -1,11 +1,10 @@
 use std::{
-    fs::OpenOptions,
     io::{IsTerminal, Write},
     path::Path,
 };
 
 use crate::utils::{
-    resolve,
+    open_secret_output, resolve,
     vault::{DecryptedValue, Vault},
 };
 use anyhow::Result;
@@ -35,6 +34,11 @@ pub fn cmd_get(
 
     match decrypted_envs.remove(key) {
         Some(DecryptedValue::Text(val)) => {
+            if out_file.is_some() {
+                anyhow::bail!(
+                    "'-o/--out' is only supported for file secrets; '{key}' is a text secret"
+                );
+            }
             println!("{}: {}", key, val.as_str());
         }
         Some(DecryptedValue::File {
@@ -44,19 +48,12 @@ pub fn cmd_get(
             file_mode,
         }) => {
             if let Some(out_path) = out_file {
-                let mut opts = OpenOptions::new();
-                opts.write(true).create(true).truncate(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    let mode = file_mode.unwrap_or(0o600);
-                    opts.mode(mode);
-                    if out_path.exists() {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(mode))?;
-                    }
-                }
-                let mut f = opts.open(out_path)?;
+                let mut f = open_secret_output(
+                    out_path,
+                    vault.file_path.as_deref(),
+                    file_mode.unwrap_or(0o600),
+                    "output file",
+                )?;
                 f.write_all(&bytes)?;
                 eprintln!(
                     "Extracted file secret '{key}' (${env_name}) to '{}'",
@@ -76,9 +73,14 @@ pub fn cmd_get(
                 std::io::stdout().write_all(&bytes)?;
             }
         }
-        None => anyhow::bail!(
-            "No entry named '{key}' found, or the provided token lacks permission to decrypt it!"
-        ),
+        None => {
+            if token_str.is_some() {
+                anyhow::bail!(
+                    "No entry named '{key}' found, or the provided token lacks permission to decrypt it!"
+                );
+            }
+            anyhow::bail!("No entry named '{key}' found!");
+        }
     }
 
     Ok(())

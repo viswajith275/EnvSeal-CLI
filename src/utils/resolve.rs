@@ -4,7 +4,7 @@ use super::token::{TokenManager, MAX_TOKEN_PAYLOAD_SIZE};
 use super::unlock;
 use super::vault::{Vault, BASE_TAG};
 use crate::utils::read_string_limited;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -14,9 +14,29 @@ use std::path::Path;
 pub const MAX_TOKEN_INPUT_SIZE: u64 = MAX_TOKEN_PAYLOAD_SIZE * 2;
 
 fn load_token_file(path: &str) -> Result<String> {
-    let file = fs::File::open(path)?;
+    let file =
+        fs::File::open(path).with_context(|| format!("Failed to open token file '{path}'"))?;
     let content = read_string_limited(file, MAX_TOKEN_INPUT_SIZE, &format!("Token file '{path}'"))?;
     Ok(content.trim().to_string())
+}
+
+fn looks_like_token_path(raw: &str) -> bool {
+    // shortcut: ambiguous dotless token strings are treated as missing files; upgrade to an explicit --token-file flag if raw unpadded tokens matter.
+    !raw.starts_with("envseal_")
+        && (raw.contains('/')
+            || raw.contains('\\')
+            || raw.starts_with('.')
+            || raw.matches('.').count() < 2)
+}
+
+fn resolve_token_target(trimmed: &str) -> Result<String> {
+    if Path::new(trimmed).exists() {
+        return load_token_file(trimmed);
+    }
+    if looks_like_token_path(trimmed) {
+        anyhow::bail!("Token file '{trimmed}' not found");
+    }
+    Ok(trimmed.to_string())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -41,19 +61,13 @@ pub fn load_token(cli_token: Option<&str>) -> Result<Option<String>> {
             let buf = read_string_limited(io::stdin(), MAX_TOKEN_INPUT_SIZE, "Token input")?;
             return Ok(Some(buf.trim().to_string()));
         }
-        if Path::new(trimmed).exists() {
-            return Ok(Some(load_token_file(trimmed)?));
-        }
-        return Ok(Some(trimmed.to_string()));
+        return Ok(Some(resolve_token_target(trimmed)?));
     }
 
     if let Ok(env_tok) = std::env::var("ENVSEAL_TOKEN") {
         let trimmed = env_tok.trim();
         if !trimmed.is_empty() {
-            if Path::new(trimmed).exists() {
-                return Ok(Some(load_token_file(trimmed)?));
-            }
-            return Ok(Some(trimmed.to_string()));
+            return Ok(Some(resolve_token_target(trimmed)?));
         }
     }
 
@@ -106,13 +120,8 @@ pub fn resolve_environment(
     let mut decrypted_envs = if let Some(token_str) = token {
         let payload = TokenManager::verify_and_extract(token_str, &vault.public_key)?;
         let active_tag = tag.unwrap_or(BASE_TAG);
-        let expected_scope = vault.tag_scope(group, active_tag)?;
         if !vault.token_scope_matches(group, active_tag, &payload.scope)? {
-            anyhow::bail!(
-                "Token scope mismatch: token is scoped for '{}', but active scope is '{}'",
-                payload.scope,
-                expected_scope
-            );
+            anyhow::bail!("Token scope mismatch: token was issued for a different group or tag");
         }
         vault.decrypt_from_token(group, tag, &payload, filter_keys)?
     } else {
@@ -152,12 +161,13 @@ fn apply_global_overrides(
     let target_tag = vals.global_tag.unwrap_or(BASE_TAG);
     let master_keys = unlock::sudo_unlock(&global_vault, Some("global overrides"), allow_env)?;
 
-    let requested_keys: Vec<&str> = vals
-        .keys
-        .iter()
-        .map(|key| key.trim())
-        .filter(|key| !key.is_empty())
-        .collect();
+    let mut requested_keys: Vec<&str> = Vec::new();
+    for raw_key in vals.keys {
+        let key = raw_key.trim();
+        if !key.is_empty() && !requested_keys.contains(&key) {
+            requested_keys.push(key);
+        }
+    }
     let filter_keys = (!vals.with_global).then_some(requested_keys.as_slice());
     let mut available_globals = global_vault.decrypt_all(
         &master_keys.master_dek,
@@ -175,27 +185,27 @@ fn apply_global_overrides(
         }
     } else {
         // fetch the values of specified keys and override/insert them
-        for raw_key in vals.keys {
-            let key = raw_key.trim();
-            if key.is_empty() {
-                continue;
-            }
-
+        let mut missing = Vec::new();
+        for key in requested_keys {
             if let Some(val) = available_globals.remove(key) {
                 decrypted_envs.insert(key.to_string(), val);
                 override_count += 1;
             } else {
-                eprintln!(
-                            "Warning: Override key '{key}' was not found in global vault (group: '{target_group}', tag: '{target_tag}'). Skipping...!!!"
-                        );
+                missing.push(key.to_string());
             }
+        }
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "Override key(s) not found in global vault (group: '{target_group}', tag: '{target_tag}'): {}",
+                missing.join(", ")
+            );
         }
     }
 
     if override_count > 0 {
         eprintln!(
-                "[envseal] Overrided {override_count} variable(s) from global vault (group: '{target_group}', tag: '{target_tag}')"
-            );
+            "[envseal] Applied {override_count} override variable(s) from global vault (group: '{target_group}', tag: '{target_tag}')"
+        );
     }
 
     Ok(())

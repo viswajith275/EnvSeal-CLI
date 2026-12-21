@@ -100,11 +100,9 @@ pub fn cmd_load(
             }
             DecryptedValue::File { env_name, .. } => {
                 // Informational warnings on stderr never pollute stdout eval pipelines
-                if !keys.is_empty() {
-                    eprintln!(
-                        "Warning: Skipping file secret '{key}' (${env_name}), 'envseal load' only exports text variables, Use 'envseal run' or 'envseal get' instead for file secrets"
-                    );
-                }
+                eprintln!(
+                    "Warning: Skipping file secret '{key}' (${env_name}), 'envseal load' only exports text variables, Use 'envseal run' or 'envseal get' instead for file secrets"
+                );
             }
         }
     }

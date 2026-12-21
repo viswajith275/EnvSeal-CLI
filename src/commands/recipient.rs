@@ -52,6 +52,13 @@ fn read_recipient_input(target: &str) -> Result<String> {
         if buffer.len() > MAX_INPUT_SIZE {
             anyhow::bail!("Recipient key file exceeds maximum supported size of 64 KB");
         }
+    } else if !target.chars().any(char::is_whitespace)
+        && (target.contains('/')
+            || target.contains('\\')
+            || target.starts_with('.')
+            || target.ends_with(".pub"))
+    {
+        anyhow::bail!("Recipient key file '{target}' not found");
     } else {
         return Ok(target.to_string());
     }
@@ -76,7 +83,7 @@ pub fn cmd_identity() -> Result<()> {
 }
 
 pub fn cmd_add(target: &str, global: bool, pref: Option<&str>, allow_env: bool) -> Result<()> {
-    let mut vault = Vault::load(global, pref)?;
+    let (mut vault, _lock) = Vault::load_for_update(global, pref)?;
     let raw = read_recipient_input(target)?;
     let incoming = extract_valid_keys(&raw);
 
@@ -110,7 +117,7 @@ pub fn cmd_add(target: &str, global: bool, pref: Option<&str>, allow_env: bool) 
     vault.envelope =
         envelope::wrap_vault_payload(&keys.master_dek, &keys.signing_key, &vault.recipients)?;
     vault.seal_integrity(&keys.signing_key)?;
-    vault.save()?;
+    vault.save_unlocked()?;
 
     SessionManager::clear_session_or_warn(&old_scope);
     SessionManager::clear_session_or_warn(&vault.legacy_master_scope()); // removing legacy scope
@@ -137,7 +144,7 @@ pub fn cmd_list(global: bool, pref: Option<&str>) -> Result<()> {
 }
 
 pub fn cmd_remove(target: &str, global: bool, pref: Option<&str>, allow_env: bool) -> Result<()> {
-    let mut vault = Vault::load(global, pref)?;
+    let (mut vault, _lock) = Vault::load_for_update(global, pref)?;
 
     // linear scan over recipients
     let idx = if let Ok(i) = target.parse::<usize>() {
@@ -175,7 +182,7 @@ pub fn cmd_remove(target: &str, global: bool, pref: Option<&str>, allow_env: boo
     vault.envelope =
         envelope::wrap_vault_payload(&keys.master_dek, &keys.signing_key, &vault.recipients)?;
     vault.seal_integrity(&keys.signing_key)?;
-    vault.save()?;
+    vault.save_unlocked()?;
     SessionManager::clear_session_or_warn(&old_scope);
     SessionManager::clear_session_or_warn(&vault.legacy_master_scope());
 

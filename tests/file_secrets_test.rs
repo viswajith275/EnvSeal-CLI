@@ -322,7 +322,14 @@ fn test_file_secret_load_skips_file_secret() {
         .success();
 
     // Default load (all keys): exports text variables, does not export file secret
-    let load_all = harness.cmd().arg("load").assert().success();
+    let load_all = harness
+        .cmd()
+        .arg("load")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "Warning: Skipping file secret 'SSH_KEY' ($SSH_KEY_PATH)",
+        ));
     let load_all_stdout = String::from_utf8_lossy(&load_all.get_output().stdout);
     assert!(load_all_stdout.contains("APP_ENV"));
     assert!(!load_all_stdout.contains("SSH_KEY"));
@@ -1059,4 +1066,278 @@ fn test_run_and_edit_remove_temp_files_after_signals() {
         !Path::new(&temp_path).exists(),
         "edit temp file leaked after signal: {temp_path}"
     );
+}
+
+#[test]
+fn test_get_out_rejects_text_secret_directory_and_symlink() {
+    let harness = FileTestHarness::new();
+
+    harness
+        .cmd()
+        .args(["set", "PLAIN_TEXT"])
+        .write_stdin("text-value")
+        .assert()
+        .success();
+
+    let text_out = harness.local_dir.join("plain.out");
+    harness
+        .cmd()
+        .args(["get", "PLAIN_TEXT", "-o"])
+        .arg(&text_out)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("only supported for file secrets"));
+    assert!(!text_out.exists());
+
+    let cert_path = harness.local_dir.join("tls.crt");
+    fs::write(&cert_path, b"cert-bytes").unwrap();
+    harness
+        .cmd()
+        .args(["set", "TLS_CERT", "--file", cert_path.to_str().unwrap()])
+        .assert()
+        .success();
+
+    let out_dir = harness.local_dir.join("outdir");
+    fs::create_dir(&out_dir).unwrap();
+    harness
+        .cmd()
+        .args(["get", "TLS_CERT", "-o"])
+        .arg(&out_dir)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is a directory"));
+
+    #[cfg(unix)]
+    {
+        let target = harness.local_dir.join("target.txt");
+        fs::write(&target, b"original").unwrap();
+        let link = harness.local_dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        harness
+            .cmd()
+            .args(["get", "TLS_CERT", "-o"])
+            .arg(&link)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("symlink"));
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn test_import_rejects_malformed_line_without_changes() {
+    let harness = FileTestHarness::new();
+    let import_path = harness.local_dir.join("bad.env");
+    fs::write(&import_path, "GOOD_KEY=good_value\nNOT_A_PAIR\n").unwrap();
+
+    harness
+        .cmd()
+        .args(["import", import_path.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Malformed line 2"));
+
+    harness.cmd().args(["get", "GOOD_KEY"]).assert().failure();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_interrupt_kills_background_descendants() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let harness = FileTestHarness::new();
+    harness
+        .cmd()
+        .args(["set", "DUMMY"])
+        .write_stdin("value")
+        .assert()
+        .success();
+
+    let script = harness.local_dir.join("background.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\nsleep 30 &\nprintf '%s' \"$!\" > \"$1\"\nwait\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let marker = harness.local_dir.join("background.pid");
+
+    let mut child = spawn_envseal_raw(
+        &harness,
+        &[
+            "run",
+            "--",
+            script.to_str().unwrap(),
+            marker.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        wait_for_path(&marker, Duration::from_secs(5)),
+        "background child did not start"
+    );
+    let grandchild_pid: libc::pid_t = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+
+    unsafe {
+        assert_eq!(libc::kill(child.id() as libc::pid_t, libc::SIGINT), 0);
+    }
+    let status = wait_child_timeout(&mut child, Duration::from_secs(5))
+        .expect("envseal run did not exit after SIGINT");
+    assert!(!status.success());
+
+    let mut gone = false;
+    for _ in 0..100 {
+        let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
+        if !alive {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !gone {
+        unsafe {
+            libc::kill(grandchild_pid, libc::SIGKILL);
+        }
+    }
+    assert!(gone, "background descendant survived interrupt");
+}
+
+#[test]
+fn test_output_paths_reject_symlinks_and_vault_overwrite() {
+    let harness = FileTestHarness::new();
+
+    harness
+        .cmd()
+        .args(["set", "PLAIN_KEY"])
+        .write_stdin("plain-value")
+        .assert()
+        .success();
+    let cert_path = harness.local_dir.join("cert.pem");
+    fs::write(&cert_path, b"cert-content").unwrap();
+    harness
+        .cmd()
+        .args([
+            "set",
+            "CERT_KEY",
+            "--file",
+            cert_path.to_str().unwrap(),
+            "--env-var",
+            "CERT_PATH",
+        ])
+        .assert()
+        .success();
+
+    let vault_path = harness.local_dir.join(".envseal");
+    let target = harness.local_dir.join("protected.txt");
+    fs::write(&target, b"original").unwrap();
+
+    #[cfg(unix)]
+    {
+        let link = harness.local_dir.join("output-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        for args in [
+            vec!["export", "-o", link.to_str().unwrap()],
+            vec!["token", "-o", link.to_str().unwrap(), "PLAIN_KEY"],
+            vec!["get", "CERT_KEY", "-o", link.to_str().unwrap()],
+        ] {
+            harness
+                .cmd()
+                .args(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("symlink"));
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+        }
+    }
+
+    for args in [
+        vec!["export", "-o", vault_path.to_str().unwrap()],
+        vec!["token", "-o", vault_path.to_str().unwrap(), "PLAIN_KEY"],
+        vec!["get", "CERT_KEY", "-o", vault_path.to_str().unwrap()],
+    ] {
+        harness
+            .cmd()
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("vault file"));
+    }
+    harness
+        .cmd()
+        .args(["get", "PLAIN_KEY"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PLAIN_KEY: plain-value"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_lock_file_symlink_is_rejected() {
+    let harness = FileTestHarness::new();
+    let victim = harness.local_dir.join("victim.txt");
+    fs::write(&victim, b"original").unwrap();
+    let lock_path = harness.local_dir.join(".envseal.lock");
+    let _ = fs::remove_file(&lock_path);
+    std::os::unix::fs::symlink(&victim, &lock_path).unwrap();
+
+    for args in [vec!["get", "MISSING"], vec!["set", "KEY"]] {
+        harness
+            .cmd()
+            .args(args)
+            .write_stdin("value")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("lock file"));
+        assert_eq!(fs::read(&victim).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn test_import_rejects_file_secret_collisions() {
+    let harness = FileTestHarness::new();
+    let cert_path = harness.local_dir.join("cert.pem");
+    fs::write(&cert_path, b"cert-bytes").unwrap();
+    harness
+        .cmd()
+        .args([
+            "set",
+            "CERT_KEY",
+            "--file",
+            cert_path.to_str().unwrap(),
+            "--env-var",
+            "CERT_PATH",
+        ])
+        .assert()
+        .success();
+
+    for (name, content, expected) in [
+        (
+            "file_name.env",
+            "GOOD=1\nCERT_KEY=override\n",
+            "file secret",
+        ),
+        (
+            "file_env.env",
+            "GOOD=1\nCERT_PATH=override\n",
+            "target env variable",
+        ),
+    ] {
+        let import_path = harness.local_dir.join(name);
+        fs::write(&import_path, content).unwrap();
+        harness
+            .cmd()
+            .args(["import", import_path.to_str().unwrap()])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(expected));
+        harness
+            .cmd()
+            .args(["get", "GOOD"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("No entry named 'GOOD' found"));
+    }
 }

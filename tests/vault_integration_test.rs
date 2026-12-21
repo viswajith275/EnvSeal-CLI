@@ -566,10 +566,10 @@ mod vault_integration_tests {
             None,
         );
         assert!(resolve_err.is_err());
-        assert!(resolve_err
-            .unwrap_err()
-            .to_string()
-            .contains("Token scope mismatch"));
+        let err = resolve_err.unwrap_err().to_string();
+        assert!(err.contains("Token scope mismatch"));
+        assert!(!err.contains("_group_"));
+        assert!(!err.contains("master_"));
     }
 
     #[test]
@@ -795,6 +795,9 @@ mod vault_integration_tests {
         // links current process dir; upgrade path: pass link dir explicitly to link_group
         let prev_dir = env::current_dir().unwrap();
         env::set_current_dir(temp_parent.path()).unwrap();
+        vault
+            .set_entry(&keys, Some("microservice"), None, "LINK_KEY", "v")
+            .unwrap();
         vault.link_group(&keys.signing_key, "microservice").unwrap();
         vault.save().unwrap();
 
@@ -961,7 +964,7 @@ line b"
 export EXPORTED_VAR='exported value'
 "#;
 
-        let parsed: HashMap<String, String> = parse_env_lines(raw).into_iter().collect();
+        let parsed: HashMap<String, String> = parse_env_lines(raw).unwrap().into_iter().collect();
         assert_eq!(parsed.get("NORMAL_KEY").unwrap(), "simple_value");
         assert_eq!(parsed.get("QUOTED_KEY").unwrap(), "single quoted");
         assert_eq!(parsed.get("BASH_ESCAPED_KEY").unwrap(), "can't stop");
@@ -1265,6 +1268,124 @@ export EXPORTED_VAR='exported value'
             TokenManager::verify_and_extract(&loaded, &signing_key.verifying_key().to_bytes())
                 .unwrap();
         assert_eq!(payload.scope, "test_scope");
+    }
+
+    #[test]
+    fn test_effective_entries_rejects_unknown_tag_and_group() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let mut vault = Vault::load(false, None).unwrap();
+        let keys = vault.unlock(true).unwrap();
+        vault.set_entry(&keys, None, None, "BASE_KEY", "v").unwrap();
+
+        let tag_err = vault
+            .effective_entries("project", "nope")
+            .unwrap_err()
+            .to_string();
+        assert!(tag_err.contains("Tag 'nope' not found in group 'project'"));
+
+        let group_err = vault
+            .effective_entries("nope", BASE_TAG)
+            .unwrap_err()
+            .to_string();
+        assert!(group_err.contains("No group named 'nope'"));
+    }
+
+    #[test]
+    fn test_remove_entry_rejects_unknown_tag() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let mut vault = Vault::load(false, None).unwrap();
+        let keys = vault.unlock(true).unwrap();
+
+        let err = vault
+            .remove_entry(&keys.signing_key, None, Some("nope"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Tag 'nope' not found in group 'project'"));
+    }
+
+    #[test]
+    fn test_list_tags_omits_empty_base() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let vault = Vault::load(false, None).unwrap();
+        assert!(vault.list_tags(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_parse_env_lines_rejects_malformed_line() {
+        use envseal::utils::parse_env_lines;
+
+        let err = parse_env_lines("# comment\nGOOD=1\nNOT_A_PAIR\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Malformed line 3"));
+
+        let err = parse_env_lines("GOOD=1\nBROKEN='unclosed\nNEXT=2\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Malformed line 2: unclosed quote"));
+    }
+
+    #[test]
+    fn test_token_generation_rejects_unknown_key() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let mut vault = Vault::load(false, None).unwrap();
+        let keys = vault.unlock(true).unwrap();
+        vault.set_entry(&keys, None, None, "KNOWN", "v").unwrap();
+
+        let err = vault
+            .generate_token_keys(&keys.master_dek, None, None, Some(&["MISSING".to_string()]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("No entry named 'MISSING' found"));
+    }
+
+    #[test]
+    fn test_token_creation_rejects_overflowing_ttl() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let vault = Vault::load(false, None).unwrap();
+        let keys = vault.unlock(true).unwrap();
+
+        let err = TokenManager::create(
+            &keys.signing_key,
+            "scope",
+            HashMap::new(),
+            "ci",
+            Some(u64::MAX),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("expiry duration is too large"));
+    }
+
+    #[test]
+    fn test_verify_rejects_malformed_token_without_internal_error() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let vault = Vault::load(false, None).unwrap();
+
+        let err = TokenManager::verify_and_extract("envseal_%%%.%%%.%%%", &vault.public_key)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Invalid token format"));
+        assert!(!err.contains("Invalid symbol"));
+    }
+
+    #[test]
+    fn test_load_token_reports_missing_file() {
+        let temp = tempdir().unwrap();
+        let missing = temp.path().join("missing.token");
+
+        let err = resolve::load_token(Some(missing.to_str().unwrap()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Token file"));
+        assert!(err.contains("not found"));
     }
 
     #[test]

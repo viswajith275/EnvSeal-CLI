@@ -22,18 +22,18 @@ pub fn cmd_import(
             file,
             MAX_SECRET_FILE_SIZE,
             &format!("Import file '{file_path}'"),
-        )?
+        )
+        .with_context(|| format!("Failed to read import file '{}'", file_path))?
     };
-    let mut vault = Vault::load(global, pref)?;
+    let parsed = parse_env_lines(&raw)?;
+    let (mut vault, _lock) = Vault::load_for_update(global, pref)?;
     let master_keys = unlock::sudo_unlock(&vault, Some("import"), allow_env)?;
-    let mut imported = 0;
+    let imported = parsed.len();
+    vault.set_text_entries_unsealed(&master_keys, group, tag, &parsed)?;
 
-    for (key, val) in parse_env_lines(&raw) {
-        vault.set_entry(&master_keys, group, tag, &key, &val)?;
-        imported += 1;
-    }
-
-    vault.save()?;
+    vault.validate_bindings()?;
+    vault.seal_integrity(&master_keys.signing_key)?;
+    vault.save_unlocked()?;
     eprintln!("successfully imported {imported} variable(s).");
     Ok(())
 }

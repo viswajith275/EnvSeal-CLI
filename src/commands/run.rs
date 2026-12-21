@@ -1,8 +1,6 @@
 use crate::cli::OverrideArgs;
 use crate::utils::vault::DecryptedValue;
-use crate::utils::{
-    git, install_interrupt_handler, resolve, vault::Vault, wait_for_child, ShredOnDrop,
-};
+use crate::utils::{install_interrupt_handler, resolve, vault::Vault, wait_for_child, ShredOnDrop};
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::process::Command;
@@ -21,8 +19,6 @@ pub fn cmd_run(
     if command.is_empty() {
         anyhow::bail!("No command specified to run.");
     }
-
-    let _ = git::auto_sync_repo_git_conf();
 
     let token_str = resolve::load_token(token)?;
     let vault = Vault::load(global, pref)?;
@@ -102,6 +98,12 @@ pub fn cmd_run(
                 active_temp_files.push(ShredOnDrop(temp));
             }
         }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        child.process_group(0);
     }
 
     let mut child = child

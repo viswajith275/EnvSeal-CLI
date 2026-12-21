@@ -7,13 +7,15 @@ pub mod token;
 pub mod unlock;
 pub mod vault;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::borrow::Cow;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::path::Path;
 use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
+use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -28,19 +30,49 @@ pub fn install_interrupt_handler() {
     });
 }
 
+#[cfg(unix)]
+fn signal_child_group(child: &mut Child, signal: i32) {
+    let pid = child.id() as libc::pid_t;
+    if unsafe { libc::kill(-pid, signal) } != 0 {
+        let _ = child.kill();
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_child_group(child: &mut Child, _signal: i32) {
+    let _ = child.kill();
+}
+
 pub fn wait_for_child(child: &mut Child) -> std::io::Result<ExitStatus> {
     // Poll quickly for the first second so short-lived commands don't pay backoff latency,
     // then slow down to keep idle CPU usage low for long-running children.
     let mut polls = 0u32;
+    let mut interrupted_at: Option<Instant> = None;
     loop {
         if let Some(status) = child.try_wait()? {
+            if interrupted_at.is_some() {
+                // The direct child can exit while background descendants ignore SIGINT.
+                #[cfg(unix)]
+                signal_child_group(child, libc::SIGKILL);
+                #[cfg(not(unix))]
+                signal_child_group(child, 0);
+            }
             return Ok(status);
         }
         if INTERRUPTED.swap(false, Ordering::SeqCst) {
-            let _ = child.kill();
+            interrupted_at.get_or_insert_with(Instant::now);
+            #[cfg(unix)]
+            signal_child_group(child, libc::SIGINT);
+            #[cfg(not(unix))]
+            signal_child_group(child, 0);
+        } else if interrupted_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+            #[cfg(unix)]
+            signal_child_group(child, libc::SIGKILL);
+            #[cfg(not(unix))]
+            signal_child_group(child, 0);
         }
         let delay_ms = if polls < 100 { 10 } else { 100 };
-        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        std::thread::sleep(Duration::from_millis(delay_ms));
         polls += 1;
     }
 }
@@ -53,6 +85,75 @@ fn format_size_limit(limit: u64) -> String {
     } else {
         format!("{limit} bytes")
     }
+}
+
+/// Opens a secret output without following symlinks and refuses to truncate the vault itself.
+pub fn open_secret_output(
+    path: &Path,
+    protected_path: Option<&Path>,
+    mode: u32,
+    kind: &str,
+) -> Result<File> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            bail!("Refusing to write {kind} to symlink '{}'", path.display());
+        }
+        if meta.is_dir() {
+            bail!("Output path '{}' is a directory", path.display());
+        }
+    }
+
+    let mut options = OpenOptions::new();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let file = options
+        .open(path)
+        .with_context(|| format!("Failed to open {kind} '{}'", path.display()))?;
+
+    if let Some(protected_path) = protected_path {
+        if let Ok(protected) = std::fs::metadata(protected_path) {
+            let opened = file
+                .metadata()
+                .with_context(|| format!("Failed to inspect output file '{}'", path.display()))?;
+            #[cfg(unix)]
+            let aliases = {
+                use std::os::unix::fs::MetadataExt;
+                opened.dev() == protected.dev() && opened.ino() == protected.ino()
+            };
+            #[cfg(not(unix))]
+            let aliases =
+                std::fs::canonicalize(path).ok() == std::fs::canonicalize(protected_path).ok();
+            if aliases {
+                bail!(
+                    "Refusing to overwrite vault file '{}' with {kind}",
+                    protected_path.display()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .with_context(|| {
+                format!(
+                    "Failed to set permissions on output file '{}'",
+                    path.display()
+                )
+            })?;
+    }
+    file.set_len(0)
+        .with_context(|| format!("Failed to truncate output file '{}'", path.display()))?;
+    Ok(file)
 }
 
 pub fn read_bytes_limited<R: Read>(reader: R, limit: u64, label: &str) -> Result<Vec<u8>> {
@@ -142,43 +243,53 @@ fn unquote(v: &str) -> String {
     }
 }
 
-pub fn parse_env_lines(raw: &str) -> Vec<(String, String)> {
+pub fn parse_env_lines(raw: &str) -> Result<Vec<(String, String)>> {
     let mut entries = Vec::new();
     let mut lines = raw.lines().peekable();
+    let mut line_no = 0usize;
 
     while let Some(line) = lines.next() {
+        line_no += 1;
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let line_clean = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
-        if let Some((k, v)) = line_clean.split_once('=') {
-            let key = k.trim();
-            if !is_valid_env_key(key) {
-                eprintln!("Warning: skipping invalid key '{key}'.");
-                continue;
-            }
-            let mut val_str = v.trim().to_string();
+        let Some((k, v)) = line_clean.split_once('=') else {
+            bail!("Malformed line {line_no}: expected KEY=VALUE");
+        };
+        let key = k.trim();
+        if !is_valid_env_key(key) {
+            eprintln!("Warning: skipping invalid key '{key}' on line {line_no}.");
+            continue;
+        }
+        let mut val_str = v.trim().to_string();
 
-            let starts_single =
-                val_str.starts_with('\'') && (!val_str.ends_with('\'') || val_str.len() == 1);
-            let starts_double =
-                val_str.starts_with('"') && (!val_str.ends_with('"') || val_str.len() == 1);
+        let starts_single =
+            val_str.starts_with('\'') && (!val_str.ends_with('\'') || val_str.len() == 1);
+        let starts_double =
+            val_str.starts_with('"') && (!val_str.ends_with('"') || val_str.len() == 1);
 
-            if starts_single || starts_double {
-                let quote_char = if starts_single { '\'' } else { '"' };
-                for next_line in lines.by_ref() {
-                    val_str.push('\n');
-                    val_str.push_str(next_line);
-                    if next_line.trim_end().ends_with(quote_char) {
-                        break;
-                    }
+        if starts_single || starts_double {
+            let quote_char = if starts_single { '\'' } else { '"' };
+            let quote_line = line_no;
+            let mut closed = false;
+            for next_line in lines.by_ref() {
+                line_no += 1;
+                val_str.push('\n');
+                val_str.push_str(next_line);
+                if next_line.trim_end().ends_with(quote_char) {
+                    closed = true;
+                    break;
                 }
             }
-
-            let val = unquote(&val_str);
-            entries.push((key.to_string(), val));
+            if !closed {
+                bail!("Malformed line {quote_line}: unclosed quote");
+            }
         }
+
+        let val = unquote(&val_str);
+        entries.push((key.to_string(), val));
     }
-    entries
+    Ok(entries)
 }

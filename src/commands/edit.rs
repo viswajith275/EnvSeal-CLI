@@ -2,7 +2,7 @@ use crate::utils::format_env_value;
 use crate::utils::parse_env_lines;
 use crate::utils::{
     crypto, install_interrupt_handler, read_string_limited, unlock, vault::Entry, vault::Vault,
-    vault::BASE_TAG, vault::MAX_VAULT_SIZE, wait_for_child, ShredOnDrop,
+    vault::BASE_TAG, vault::LOCAL_GROUP_NAME, vault::MAX_VAULT_SIZE, wait_for_child, ShredOnDrop,
 };
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashSet};
@@ -19,19 +19,32 @@ pub fn cmd_edit(
     pref: Option<&str>,
     allow_env: bool,
 ) -> Result<()> {
-    let mut vault = Vault::load(global, pref)?;
+    // the exclusive vault lock is held during the editor session
+    let (mut vault, _lock) = Vault::load_for_update(global, pref)?;
     let master_keys = unlock::sudo_unlock(&vault, Some("edit"), allow_env)?;
     let group_name = vault.resolve_group_name(group)?;
     let active_tag = tag.unwrap_or(BASE_TAG);
 
+    let scope_exists = vault
+        .entries
+        .get(&group_name)
+        .is_some_and(|group| active_tag == BASE_TAG || group.tags.contains_key(active_tag));
     let (existing_text_keys, file_secrets): (Vec<String>, Vec<(String, String)>) = {
         let mut text_k = Vec::new();
         let mut file_k = BTreeMap::new();
-        for (name, (entry, entry_tag)) in vault.effective_entries(&group_name, active_tag)? {
-            if let Some(ref env_name) = entry.file_env {
-                file_k.insert(name.to_string(), env_name.clone());
-            } else if entry_tag == active_tag {
-                text_k.push(name.to_string());
+        if scope_exists {
+            for (name, (entry, entry_tag)) in vault.effective_entries(&group_name, active_tag)? {
+                if let Some(ref env_name) = entry.file_env {
+                    file_k.insert(name.to_string(), env_name.clone());
+                } else if entry_tag == active_tag {
+                    text_k.push(name.to_string());
+                }
+            }
+        } else if let Some(group) = vault.entries.get(&group_name) {
+            for (name, entry) in &group.base {
+                if let Some(ref env_name) = entry.file_env {
+                    file_k.insert(name.clone(), env_name.clone());
+                }
             }
         }
         (text_k, file_k.into_iter().collect())
@@ -122,11 +135,18 @@ pub fn cmd_edit(
 
     let mut editor = Command::new(&parts[0]);
     editor.args(&parts[1..]).arg(temp.0.path());
-    let mut child = editor
-        .spawn()
-        .with_context(|| format!("Failed to run editor '{editor_var}' !!"))?;
-    let status = wait_for_child(&mut child)
-        .with_context(|| format!("Failed to run editor '{editor_var}' !!"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        editor.process_group(0);
+    }
+    let editor_name = parts.first().map(String::as_str).unwrap_or(fallback);
+    let mut child = editor.spawn().with_context(|| {
+        format!("Failed to run editor '{editor_name}'. Set EDITOR or install it.")
+    })?;
+    let status = wait_for_child(&mut child).with_context(|| {
+        format!("Failed to run editor '{editor_name}'. Set EDITOR or install it.")
+    })?;
 
     if !status.success() {
         anyhow::bail!("Editor exited with error status: {status}!!");
@@ -141,7 +161,7 @@ pub fn cmd_edit(
         return Ok(());
     }
 
-    let parsed = parse_env_lines(&updated_content);
+    let parsed = parse_env_lines(&updated_content)?;
     let new_map: BTreeMap<String, String> = parsed.into_iter().collect();
     let new_keys: HashSet<&str> = new_map.keys().map(String::as_str).collect();
 
@@ -160,7 +180,12 @@ pub fn cmd_edit(
         }
     }
 
-    let group_entry = vault.entries.entry(group_name.clone()).or_default();
+    if existing_text_keys.is_empty() && new_map.is_empty() {
+        eprintln!("No changes made");
+        return Ok(());
+    }
+
+    let mut group_entry = vault.entries.remove(&group_name).unwrap_or_default();
     let scope_dek = crypto::derive_scope_dek(&master_keys.master_dek, &group_name, active_tag);
 
     for key in &existing_text_keys {
@@ -195,17 +220,19 @@ pub fn cmd_edit(
         }
     }
 
-    if active_tag != BASE_TAG
-        && group_entry
-            .tags
-            .get(active_tag)
-            .is_some_and(|t| t.entries.is_empty())
-    {
-        group_entry.tags.remove(active_tag);
+    group_entry.tags.retain(|_, tag| !tag.entries.is_empty());
+    let keep_group = !group_entry.base.is_empty()
+        || !group_entry.tags.is_empty()
+        || (vault.is_local() && group_name == LOCAL_GROUP_NAME);
+    if keep_group {
+        vault.entries.insert(group_name.clone(), group_entry);
+    } else {
+        vault.link_index.remove(&group_entry.link);
     }
 
+    vault.validate_bindings()?;
     vault.seal_integrity(&master_keys.signing_key)?;
-    vault.save()?;
+    vault.save_unlocked()?;
     eprintln!("vault updated successfully.");
     Ok(())
 }

@@ -1,10 +1,9 @@
 use crate::cli::OverrideArgs;
 use crate::utils::format_env_value;
 use crate::utils::vault::DecryptedValue;
-use crate::utils::{resolve, vault::Vault};
+use crate::utils::{open_secret_output, resolve, vault::Vault};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
-use std::fs;
 use std::io::stdout;
 use std::io::Write;
 use std::path::Path;
@@ -92,24 +91,12 @@ pub fn cmd_export(
         return Ok(());
     }
 
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let mut file = options
-        .open(output_path)
-        .with_context(|| format!("Failed to open export file '{}'", output_path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(output_path, fs::Permissions::from_mode(0o600));
-    }
+    let mut file = open_secret_output(
+        output_path,
+        vault.file_path.as_deref(),
+        0o600,
+        "export file",
+    )?;
 
     file.write_all(buffer.as_bytes())
         .with_context(|| format!("Failed to write export file '{}'", output_path.display()))?;

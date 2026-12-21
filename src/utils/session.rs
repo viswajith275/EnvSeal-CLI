@@ -25,6 +25,13 @@ struct SessionData {
 
 pub struct SessionManager;
 
+fn is_keyring_unavailable(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<keyring::Error>(),
+        Some(keyring::Error::PlatformFailure(_) | keyring::Error::NoStorageAccess(_))
+    )
+}
+
 impl SessionManager {
     fn get_entry(scope: &str) -> Result<Entry, keyring::Error> {
         Entry::new(SERVICE_NAME, scope)
@@ -42,20 +49,27 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Caches keys, warning instead of failing when the OS keyring is unavailable.
+    /// Caches keys, ignoring failures when the OS keyring is unavailable.
     pub fn cache_keys_or_warn(scope: &str, keys: CachedKeys) {
         if let Err(err) = Self::cache_keys(scope, keys) {
-            eprintln!(
-                "[envseal] warning: could not cache session keys for scope '{scope}': {err}. You may be prompted again on the next command."
-            );
+            if !is_keyring_unavailable(&err) {
+                eprintln!("[envseal] warning: could not cache session keys in OS keyring: {err}");
+            }
         }
     }
 
-    /// Removes the cached keys
+    /// Removes the cached keys; an unavailable keyring means there is no cache to clear.
     pub fn clear_session(scope: &str) -> Result<()> {
-        let entry = Self::get_entry(scope)?;
+        let entry = match Self::get_entry(scope) {
+            Ok(entry) => entry,
+            Err(keyring::Error::PlatformFailure(_) | keyring::Error::NoStorageAccess(_)) => {
+                return Ok(())
+            }
+            Err(e) => return Err(e.into()),
+        };
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(keyring::Error::PlatformFailure(_) | keyring::Error::NoStorageAccess(_)) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
@@ -64,7 +78,7 @@ impl SessionManager {
     pub fn clear_session_or_warn(scope: &str) {
         if let Err(err) = Self::clear_session(scope) {
             eprintln!(
-                "[envseal] warning: could not clear cached session keys for scope '{scope}': {err}. Cached keys may remain until they expire."
+                "[envseal] warning: could not clear cached session keys in OS keyring: {err}"
             );
         }
     }

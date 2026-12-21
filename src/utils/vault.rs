@@ -204,6 +204,29 @@ pub struct Vault {
     pub file_path: Option<PathBuf>,
 }
 
+/// Held across a mutating read-modify-write so concurrent writers cannot lose updates.
+pub struct VaultLock(File);
+
+impl Drop for VaultLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn open_lock(lock_path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options
+        .open(lock_path)
+        .with_context(|| format!("Failed to open lock file '{}'", lock_path.display()))
+}
+
 #[derive(Serialize)]
 struct SignableVault<'a> {
     pub recipients: &'a [String],
@@ -375,18 +398,21 @@ impl Vault {
         group_name: &str,
         active_tag: &'b str,
     ) -> Result<BTreeMap<&'a str, (&'a Entry, &'b str)>> {
-        let base = self
-            .scope_entries(group_name, BASE_TAG)
+        let group = self
+            .entries
+            .get(group_name)
             .ok_or_else(|| anyhow!("No group named '{group_name}'"))?;
         let mut target_entries = BTreeMap::new();
-        for (name, entry) in base {
+        for (name, entry) in &group.base {
             target_entries.insert(name.as_str(), (entry, BASE_TAG));
         }
         if active_tag != BASE_TAG {
-            if let Some(tag_entries) = self.scope_entries(group_name, active_tag) {
-                for (name, entry) in tag_entries {
-                    target_entries.insert(name.as_str(), (entry, active_tag));
-                }
+            let tag_entries = group
+                .tags
+                .get(active_tag)
+                .ok_or_else(|| anyhow!("Tag '{active_tag}' not found in group '{group_name}'"))?;
+            for (name, entry) in &tag_entries.entries {
+                target_entries.insert(name.as_str(), (entry, active_tag));
             }
         }
         Ok(target_entries)
@@ -566,6 +592,12 @@ impl Vault {
             if let Some(local_path) = Self::find_local_seal(&filename) {
                 return Ok(local_path);
             }
+            if let Some(name) = pref {
+                anyhow::bail!(
+                    "No vault found for profile '{name}' (expected '{}')",
+                    filename
+                );
+            }
         }
         let dirs = ProjectDirs::from("dev", "envseal", "envseal")
             .ok_or_else(|| anyhow!("Could not determine OS config directory"))?;
@@ -632,17 +664,32 @@ impl Vault {
             anyhow::bail!("No vault found. Run 'envseal init' first.");
         }
         let lock_path = Self::lock_path(&path);
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&lock_path)?;
+        let lock_file = open_lock(&lock_path)?;
         lock_file
             .lock_shared()
             .with_context(|| format!("Failed to acquire read lock on '{}'", lock_path.display()))?;
+        let result = Self::read_vault(&path);
+        let _ = lock_file.unlock();
+        result
+    }
 
-        let file = File::open(&path)
+    /// Load a vault while holding the exclusive lock until the returned guard is dropped.
+    pub fn load_for_update(force_global: bool, pref: Option<&str>) -> Result<(Self, VaultLock)> {
+        let path = Self::resolve_path(false, force_global, pref)?;
+        if !path.exists() {
+            anyhow::bail!("No vault found. Run 'envseal init' first.");
+        }
+        let lock_path = Self::lock_path(&path);
+        let lock_file = open_lock(&lock_path)?;
+        lock_file.lock().with_context(|| {
+            format!("Failed to acquire write lock on '{}'", lock_path.display())
+        })?;
+        let vault = Self::read_vault(&path)?;
+        Ok((vault, VaultLock(lock_file)))
+    }
+
+    fn read_vault(path: &Path) -> Result<Self> {
+        let file = File::open(path)
             .with_context(|| format!("Failed to open vault at '{}'", path.display()))?;
         let mut data = String::new();
         file.take(MAX_VAULT_SIZE + 1)
@@ -655,11 +702,10 @@ impl Vault {
                 MAX_VAULT_SIZE / (1024 * 1024)
             );
         }
-        lock_file.unlock()?;
 
         let mut vault: Vault = toml::from_str(&data)
             .with_context(|| format!("Failed to parse vault at '{}'", path.display()))?;
-        vault.file_path = Some(path);
+        vault.file_path = Some(path.to_path_buf());
         Ok(vault)
     }
 
@@ -667,9 +713,12 @@ impl Vault {
         if !path.exists() {
             anyhow::bail!("Vault file does not exist: {}", path.display());
         }
-        let file = File::open(path)?;
+        let file = File::open(path)
+            .with_context(|| format!("Failed to open vault at '{}'", path.display()))?;
         let mut data = String::new();
-        file.take(MAX_VAULT_SIZE + 1).read_to_string(&mut data)?;
+        file.take(MAX_VAULT_SIZE + 1)
+            .read_to_string(&mut data)
+            .with_context(|| format!("Failed to read vault data from '{}'", path.display()))?;
         if data.len() as u64 > MAX_VAULT_SIZE {
             anyhow::bail!(
                 "Vault at '{}' exceeds the maximum supported size of {} MB",
@@ -685,18 +734,22 @@ impl Vault {
     pub fn save(&self) -> Result<()> {
         let path = self.file_path.as_ref().context("Vault path not defined")?;
         let lock_path = Self::lock_path(path);
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&lock_path)?;
+        let lock_file = open_lock(&lock_path)?;
         lock_file.lock().with_context(|| {
             format!("Failed to acquire write lock on '{}'", lock_path.display())
         })?;
+        let result = self.save_unlocked();
+        let _ = lock_file.unlock();
+        result
+    }
+
+    /// Write the vault while the caller already holds the exclusive lock from `load_for_update`.
+    pub fn save_unlocked(&self) -> Result<()> {
+        let path = self.file_path.as_ref().context("Vault path not defined")?;
 
         // Drop legacy .lock file
         let legacy_lock = path.with_extension("lock");
+        let lock_path = Self::lock_path(path);
         if legacy_lock != lock_path {
             let _ = fs::remove_file(&legacy_lock);
         }
@@ -708,7 +761,6 @@ impl Vault {
         temp_file.flush()?;
         temp_file.as_file().sync_all()?;
         temp_file.persist(path)?;
-        lock_file.unlock()?;
         Ok(())
     }
 
@@ -762,6 +814,11 @@ impl Vault {
     pub fn link_group(&mut self, signing_key: &SigningKey, group: &str) -> Result<()> {
         if self.is_local() {
             return Err(anyhow!("Local vaults cannot configure linking"));
+        }
+        if !self.entries.contains_key(group) {
+            anyhow::bail!(
+                "No group named '{group}'. Create it first with 'envseal set -G -g {group} <KEY>'."
+            );
         }
         if let Some(existing_group) = self.entries.get(group) {
             self.link_index.remove(&existing_group.link);
@@ -860,6 +917,20 @@ impl Vault {
         name: &str,
         value: &str,
     ) -> Result<()> {
+        self.set_entry_unsealed(keys, group, tag, name, value)?;
+        self.seal_integrity(&keys.signing_key)?;
+        Ok(())
+    }
+
+    /// Inserts a text entry without re-signing; callers must call `seal_integrity` before saving.
+    pub fn set_entry_unsealed(
+        &mut self,
+        keys: &VaultKeys,
+        group: Option<&str>,
+        tag: Option<&str>,
+        name: &str,
+        value: &str,
+    ) -> Result<()> {
         let group_name = self.resolve_group_name(group)?;
         let active_tag = tag.unwrap_or(BASE_TAG);
         let bindings = self.scope_bindings(&group_name, active_tag);
@@ -903,7 +974,81 @@ impl Vault {
             tag_entry.entries.insert(name.to_string(), entry);
         }
 
-        self.seal_integrity(&keys.signing_key)?;
+        Ok(())
+    }
+
+    pub fn set_text_entries_unsealed(
+        &mut self,
+        keys: &VaultKeys,
+        group: Option<&str>,
+        tag: Option<&str>,
+        entries: &[(String, String)],
+    ) -> Result<()> {
+        let group_name = self.resolve_group_name(group)?;
+        let active_tag = tag.unwrap_or(BASE_TAG);
+        let mut file_bindings: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(group_entry) = self.entries.get(&group_name) {
+            for (name, entry) in &group_entry.base {
+                if let Some(env_name) = &entry.file_env {
+                    file_bindings.insert(name.clone(), env_name.clone());
+                }
+            }
+            if active_tag != BASE_TAG {
+                if let Some(tag_entry) = group_entry.tags.get(active_tag) {
+                    for (name, entry) in &tag_entry.entries {
+                        match &entry.file_env {
+                            Some(env_name) => {
+                                file_bindings.insert(name.clone(), env_name.clone());
+                            }
+                            None => {
+                                file_bindings.remove(name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut env_bindings: BTreeMap<&str, &str> = BTreeMap::new();
+        for (name, env_name) in &file_bindings {
+            env_bindings.insert(env_name.as_str(), name.as_str());
+        }
+
+        let scope_dek = crypto::derive_scope_dek(&keys.master_dek, &group_name, active_tag);
+        let group_entry = self.entries.entry(group_name).or_default();
+        let target_entries = if active_tag == BASE_TAG {
+            &mut group_entry.base
+        } else {
+            &mut group_entry
+                .tags
+                .entry(active_tag.to_string())
+                .or_default()
+                .entries
+        };
+
+        for (name, value) in entries {
+            if file_bindings.contains_key(name) {
+                anyhow::bail!(
+                    "'{name}' is currently a file secret, Use 'envseal remove' to delete it before setting it as a text secret"
+                );
+            }
+            if let Some(file_key) = env_bindings.get(name.as_str()) {
+                anyhow::bail!(
+                    "Collision: '{name}' is already the target env variable for file secret '{file_key}'"
+                );
+            }
+            let entry_key = crypto::derive_entry_key(&scope_dek, name);
+            let (nonce, ciphertext) = crypto::encrypt(&entry_key, value.as_bytes())?;
+            target_entries.insert(
+                name.clone(),
+                Entry {
+                    nonce: nonce.to_vec(),
+                    ciphertext,
+                    file_env: None,
+                    file_name: None,
+                    file_mode: None,
+                },
+            );
+        }
         Ok(())
     }
 
@@ -958,9 +1103,11 @@ impl Vault {
         }
 
         let mut original = Zeroizing::new(Vec::new());
-        File::open(path)?
+        File::open(path)
+            .with_context(|| format!("Failed to open file secret '{}'", path.display()))?
             .take(MAX_SECRET_FILE_SIZE + 1)
-            .read_to_end(&mut original)?;
+            .read_to_end(&mut original)
+            .with_context(|| format!("Failed to read file secret '{}'", path.display()))?;
 
         if original.len() as u64 > MAX_SECRET_FILE_SIZE {
             anyhow::bail!(
@@ -1062,7 +1209,9 @@ impl Vault {
                 .remove(name_str)
                 .ok_or_else(|| anyhow!("No entry '{name_str}'"))?;
         } else if name_str.is_empty() {
-            group_entry.tags.remove(active_tag);
+            if group_entry.tags.remove(active_tag).is_none() {
+                anyhow::bail!("Tag '{active_tag}' not found in group '{group_name}'");
+            }
         } else {
             let tag_empty = {
                 let tag_entry = group_entry
@@ -1094,6 +1243,13 @@ impl Vault {
         let group_name = self.resolve_group_name(group)?;
         let active_tag = tag.unwrap_or(BASE_TAG);
         let target_entries = self.effective_entries(&group_name, active_tag)?;
+        if let Some(keys) = filter_keys {
+            for key in keys {
+                if !key.is_empty() && !target_entries.contains_key(key.as_str()) {
+                    anyhow::bail!("No entry named '{key}' found in tag '{active_tag}' or base");
+                }
+            }
+        }
         let mut token_keys = std::collections::HashMap::new();
         let base_scope_dek = crypto::derive_scope_dek(master_dek, &group_name, BASE_TAG);
         let tag_scope_dek = (active_tag != BASE_TAG)
@@ -1188,7 +1344,10 @@ impl Vault {
             .entries
             .get(&group_name)
             .ok_or_else(|| anyhow!("No group named '{group_name}'"))?;
-        let mut tags = vec![BASE_TAG.to_string()];
+        let mut tags = Vec::new();
+        if !group_entry.base.is_empty() {
+            tags.push(BASE_TAG.to_string());
+        }
         tags.extend(
             group_entry
                 .tags

@@ -12,7 +12,7 @@ pub fn cmd_remove(
     force: bool,
     allow_env: bool,
 ) -> Result<()> {
-    let mut vault = Vault::load(global, pref)?;
+    let (mut vault, _lock) = Vault::load_for_update(global, pref)?;
 
     if key.is_some() && tag.is_none() {
         if let Some(branch) = resolve::auto_tag(&vault, group, None) {
@@ -42,7 +42,7 @@ pub fn cmd_remove(
     }
 
     vault.remove_entry(&master_keys.signing_key, group, tag, key)?;
-    vault.save()?;
+    vault.save_unlocked()?;
     eprintln!("deletion successful!");
 
     Ok(())

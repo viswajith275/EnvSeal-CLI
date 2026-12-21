@@ -39,9 +39,25 @@ pub fn get_or_create_default_recipient() -> Result<String> {
         for line in contents.lines() {
             let trimmed = line.trim();
             if let Ok(id) = trimmed.parse::<age::x25519::Identity>() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&id_path, fs::Permissions::from_mode(0o600)).with_context(
+                        || {
+                            format!(
+                                "Failed to restrict permissions on identity file '{}'",
+                                id_path.display()
+                            )
+                        },
+                    )?;
+                }
                 return Ok(id.to_public().to_string());
             }
         }
+        anyhow::bail!(
+            "Identity file '{}' exists but contains no valid age identity; refusing to overwrite it. Repair or remove the file to generate a new identity.",
+            id_path.display()
+        );
     }
 
     // Fallback: Generate fresh Age identity inside envseal's config dir
@@ -54,7 +70,7 @@ pub fn get_or_create_default_recipient() -> Result<String> {
     let secret = identity.to_string();
 
     let mut options = fs::OpenOptions::new();
-    options.create(true).write(true).truncate(true);
+    options.create_new(true).write(true);
 
     #[cfg(unix)]
     {
@@ -62,7 +78,9 @@ pub fn get_or_create_default_recipient() -> Result<String> {
         options.mode(0o600);
     }
 
-    let mut file = options.open(&id_path)?;
+    let mut file = options
+        .open(&id_path)
+        .with_context(|| format!("Failed to create identity file '{}'", id_path.display()))?;
     writeln!(file, "# created by envseal")?;
     writeln!(file, "# public key: {pubkey}")?;
     writeln!(file, "{}", secret.expose_secret())?;

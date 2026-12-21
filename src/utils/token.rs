@@ -1,4 +1,3 @@
-// src/utils/token.rs
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -45,7 +44,13 @@ impl TokenManager {
         description: Option<&str>,
     ) -> Result<String> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let expiry_time = ttl_seconds.map(|t| now + t);
+        let expiry_time = match ttl_seconds {
+            Some(t) => Some(
+                now.checked_add(t)
+                    .ok_or_else(|| anyhow!("Token expiry duration is too large"))?,
+            ),
+            None => None,
+        };
         let payload = TokenPayload {
             scope: scope.to_string(),
             key_material: TokenKeyMaterial::GranularKeys(keys),
@@ -79,22 +84,37 @@ impl TokenManager {
             .split_once('.')
             .ok_or_else(|| anyhow!("Invalid token format!!"))?;
 
-        let pk_bytes = URL_SAFE_NO_PAD.decode(pk_b64)?;
+        let decode = |s: &str| {
+            URL_SAFE_NO_PAD
+                .decode(s)
+                .map_err(|_| anyhow!("Invalid token format!!"))
+        };
+
+        let pk_bytes = decode(pk_b64)?;
         if pk_bytes.as_slice() != public_key {
             return Err(anyhow!(
                 "ACCESS DENIED: Token does not belong to this vault!"
             ));
         }
 
-        let verifying_key = VerifyingKey::from_bytes(pk_bytes.as_slice().try_into()?)?;
-        let sign_bytes = URL_SAFE_NO_PAD.decode(signature_b64)?;
-        let signature = Signature::from_bytes(sign_bytes.as_slice().try_into()?);
+        let pk_array: [u8; 32] = pk_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("Invalid token format!!"))?;
+        let verifying_key =
+            VerifyingKey::from_bytes(&pk_array).map_err(|_| anyhow!("Invalid token format!!"))?;
+        let sign_bytes = decode(signature_b64)?;
+        let signature_array: [u8; 64] = sign_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("Invalid token format!!"))?;
+        let signature = Signature::from_bytes(&signature_array);
 
         verifying_key
             .verify(signed_data.as_bytes(), &signature)
             .map_err(|_| anyhow!("ACCESS DENIED: Token signature verification failed!!"))?;
 
-        let compressed_payload = URL_SAFE_NO_PAD.decode(payload_b64)?;
+        let compressed_payload = decode(payload_b64)?;
 
         let mut decoder = zstd::stream::read::Decoder::new(compressed_payload.as_slice())
             .map_err(|_| anyhow!("Failed to decompress token payload!"))?;
@@ -111,11 +131,12 @@ impl TokenManager {
             );
         }
 
-        let payload: TokenPayload = serde_json::from_slice(&json_bytes)?;
+        let payload: TokenPayload =
+            serde_json::from_slice(&json_bytes).map_err(|_| anyhow!("Invalid token payload!!"))?;
 
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         if let Some(exp) = payload.exp {
-            if now > exp {
+            if now >= exp {
                 return Err(anyhow!(
                     "Token expired, Create a new one to continue using!!"
                 ));
