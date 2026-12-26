@@ -13,11 +13,10 @@ directories = "6.0.0"
 anyhow = "1"
 base64 = "0.22.1"
 zstd = "0.13.3"
-keyring = "4.1.6"
 
 # Cryptography and security
 aes-gcm = { version = "0.11.0", default-features = false, features = ["aes", "alloc", "getrandom"] }
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "rand_core"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
 hkdf = "0.13.0"
 sha2 = { version = "0.11.0", default-features = false }
 zeroize = { version = "1", features = ["zeroize_derive", "serde"] }

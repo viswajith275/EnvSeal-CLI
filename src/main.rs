@@ -198,7 +198,6 @@ fn main() -> Result<std::process::ExitCode> {
             allow_env,
         )?,
         Commands::Rotate => commands::rotate::cmd_rotate(global, pref, allow_env)?,
-        Commands::Clear => commands::clear::cmd_clear(global, pref)?,
         Commands::Merge {
             base,
             ours,

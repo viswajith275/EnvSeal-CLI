@@ -3,40 +3,62 @@ use crate::utils::vault::DecryptedValue;
 use super::token::{TokenManager, MAX_TOKEN_PAYLOAD_SIZE};
 use super::unlock;
 use super::vault::{Vault, BASE_TAG};
-use crate::utils::read_string_limited;
+use crate::utils::{read_string_limited, strip_envseal_env};
 use anyhow::{anyhow, Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
+use zeroize::Zeroizing;
 
 // Base64 expands the payload by 4/3; keep headroom for the prefix, signature, and whitespace.
 pub const MAX_TOKEN_INPUT_SIZE: u64 = MAX_TOKEN_PAYLOAD_SIZE * 2;
 
-fn load_token_file(path: &str) -> Result<String> {
-    let file =
-        fs::File::open(path).with_context(|| format!("Failed to open token file '{path}'"))?;
-    let content = read_string_limited(file, MAX_TOKEN_INPUT_SIZE, &format!("Token file '{path}'"))?;
-    Ok(content.trim().to_string())
+fn load_token_file(path: &str) -> Result<Zeroizing<String>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Keep FIFOs/devices from blocking before the regular-file check.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("Failed to open token file '{path}'"))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Failed to inspect token file '{path}'"))?;
+    if !metadata.is_file() {
+        anyhow::bail!("Token file '{path}' is not a regular file");
+    }
+    let content = Zeroizing::new(read_string_limited(
+        file,
+        MAX_TOKEN_INPUT_SIZE,
+        &format!("Token file '{path}'"),
+    )?);
+    Ok(Zeroizing::new(content.trim().to_string()))
 }
 
 fn looks_like_token_path(raw: &str) -> bool {
-    // shortcut: ambiguous dotless token strings are treated as missing files; upgrade to an explicit --token-file flag if raw unpadded tokens matter.
-    !raw.starts_with("envseal_")
-        && (raw.contains('/')
-            || raw.contains('\\')
-            || raw.starts_with('.')
-            || raw.matches('.').count() < 2)
+    // shortcut: ambiguous token-like names (envseal-prefixed or two-dot) are treated as tokens; upgrade to an explicit --token-file flag if such file paths matter.
+    raw.contains('/')
+        || raw.contains('\\')
+        || raw.starts_with('.')
+        || (!raw.starts_with("envseal") && raw.matches('.').count() != 2)
 }
 
-fn resolve_token_target(trimmed: &str) -> Result<String> {
+fn resolve_token_target(trimmed: &str) -> Result<Zeroizing<String>> {
+    if trimmed.is_empty() {
+        anyhow::bail!("Token input is empty");
+    }
     if Path::new(trimmed).exists() {
         return load_token_file(trimmed);
     }
     if looks_like_token_path(trimmed) {
         anyhow::bail!("Token file '{trimmed}' not found");
     }
-    Ok(trimmed.to_string())
+    Ok(Zeroizing::new(trimmed.to_string()))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -54,17 +76,26 @@ impl<'a> OverrideVals<'a> {
 }
 
 // helper which analyse and parse token, stdin and token path
-pub fn load_token(cli_token: Option<&str>) -> Result<Option<String>> {
+pub fn load_token(cli_token: Option<&str>) -> Result<Option<Zeroizing<String>>> {
     if let Some(target) = cli_token {
         let trimmed = target.trim();
         if trimmed == "-" {
-            let buf = read_string_limited(io::stdin(), MAX_TOKEN_INPUT_SIZE, "Token input")?;
-            return Ok(Some(buf.trim().to_string()));
+            let buf = Zeroizing::new(read_string_limited(
+                io::stdin(),
+                MAX_TOKEN_INPUT_SIZE,
+                "Token input",
+            )?);
+            let stdin_token = buf.trim();
+            if stdin_token.is_empty() {
+                anyhow::bail!("Token input is empty");
+            }
+            return Ok(Some(Zeroizing::new(stdin_token.to_string())));
         }
         return Ok(Some(resolve_token_target(trimmed)?));
     }
 
     if let Ok(env_tok) = std::env::var("ENVSEAL_TOKEN") {
+        let env_tok = Zeroizing::new(env_tok);
         let trimmed = env_tok.trim();
         if !trimmed.is_empty() {
             return Ok(Some(resolve_token_target(trimmed)?));
@@ -84,7 +115,9 @@ pub fn auto_tag(vault: &Vault, group: Option<&str>, tag: Option<&str>) -> Option
     if group_entry.tags.is_empty() {
         return None;
     }
-    let out = std::process::Command::new("git")
+    let mut git_cmd = std::process::Command::new("git");
+    strip_envseal_env(&mut git_cmd);
+    let out = git_cmd
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .ok()?;

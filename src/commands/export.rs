@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::io::stdout;
 use std::io::Write;
 use std::path::Path;
+use zeroize::Zeroizing;
 
 pub fn cmd_export(
     group: Option<&str>,
@@ -52,7 +53,7 @@ pub fn cmd_export(
         &vault,
         group,
         auto_tag.as_deref(),
-        token_str.as_deref(),
+        token_str.as_ref().map(|t| t.as_str()),
         allow_env,
         Some(&override_val),
         (!keys.is_empty()).then_some(keys.as_slice()),
@@ -70,12 +71,15 @@ pub fn cmd_export(
         decrypted_envs.retain(|k, _| requested.contains(k.as_str()));
     }
 
-    let mut buffer = String::new();
+    let mut buffer = Zeroizing::new(String::new());
     let mut exported_count = 0;
     for (key, value) in &decrypted_envs {
         match value {
             DecryptedValue::Text(val) => {
-                buffer.push_str(&format!("{}={}\n", key, format_env_value(val)));
+                buffer.push_str(key);
+                buffer.push('=');
+                buffer.push_str(&format_env_value(val));
+                buffer.push('\n');
                 exported_count += 1;
             }
             DecryptedValue::File { env_name, .. } => {

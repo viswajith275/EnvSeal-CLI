@@ -4,6 +4,7 @@ use crate::utils::vault::DecryptedValue;
 use crate::utils::{resolve, vault::Vault};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashSet};
+use zeroize::Zeroizing;
 
 #[derive(Debug)]
 enum ShellType {
@@ -73,7 +74,7 @@ pub fn cmd_load(
         &vault,
         group,
         auto_tag.as_deref(),
-        token_str.as_deref(),
+        token_str.as_ref().map(|t| t.as_str()),
         allow_env,
         Some(&override_val),
         (!keys.is_empty()).then_some(keys.as_slice()),
@@ -123,18 +124,27 @@ pub fn cmd_load(
         }
         match shell {
             ShellType::Posix => {
-                let escaped_val = value.replace('\'', "'\\''");
-                println!("export {}='{}'", key, escaped_val);
+                let escaped_val = Zeroizing::new(value.replace('\'', "'\\''"));
+                println!("export {}='{}'", key, escaped_val.as_str());
             }
             ShellType::Fish => {
-                let escaped_val = value.replace('\\', "\\\\").replace('\'', "\\'");
-                println!("set -gx {} '{}'", key, escaped_val);
+                let escaped_val = Zeroizing::new(value.replace('\\', "\\\\").replace('\'', "\\'"));
+                println!("set -gx {} '{}'", key, escaped_val.as_str());
             }
             ShellType::PowerShell => {
-                let escaped_val = value.replace('\'', "''");
-                println!("$env:{}='{}'", key, escaped_val);
+                let escaped_val = Zeroizing::new(value.replace('\'', "''"));
+                println!("$env:{}='{}'", key, escaped_val.as_str());
             }
             ShellType::Cmd => {
+                if value
+                    .chars()
+                    .any(|c| matches!(c, '"' | '%' | '!' | '\r' | '\n' | '\0'))
+                {
+                    eprintln!(
+                        "Warning: Skipping '{key}' for cmd.exe output because its value contains characters that cannot be safely quoted"
+                    );
+                    continue;
+                }
                 println!("set \"{}={}\"", key, value.as_str());
             }
         }

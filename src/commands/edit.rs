@@ -1,16 +1,17 @@
 use crate::utils::format_env_value;
 use crate::utils::parse_env_lines;
 use crate::utils::{
-    crypto, install_interrupt_handler, read_string_limited, unlock, vault::Entry, vault::Vault,
-    vault::BASE_TAG, vault::LOCAL_GROUP_NAME, vault::MAX_VAULT_SIZE, wait_for_child, ShredOnDrop,
+    crypto, install_interrupt_handler, read_string_limited, strip_envseal_env, unlock,
+    vault::Entry, vault::Vault, vault::BASE_TAG, vault::LOCAL_GROUP_NAME, vault::MAX_VAULT_SIZE,
+    wait_for_child, ShredOnDropDir,
 };
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
-use tempfile::NamedTempFile;
+use zeroize::Zeroizing;
 
 pub fn cmd_edit(
     group: Option<&str>,
@@ -51,7 +52,7 @@ pub fn cmd_edit(
     };
 
     // Initial buffer
-    let mut initial_content = String::new();
+    let mut initial_content = Zeroizing::new(String::new());
     initial_content.push_str(&format!(
         "# ==============================================================================\n\
          # envseal edit :: group='{group_name}', tag='{active_tag}'\n\
@@ -86,14 +87,28 @@ pub fn cmd_edit(
 
     for key in &existing_text_keys {
         if let Ok(val) = vault.get_entry(&master_keys.master_dek, Some(&group_name), tag, key) {
-            initial_content.push_str(&format!("{key}={}\n", format_env_value(&val)));
+            initial_content.push_str(key);
+            initial_content.push('=');
+            initial_content.push_str(&format_env_value(&val));
+            initial_content.push('\n');
         }
     }
 
     install_interrupt_handler();
-    let mut temp = ShredOnDrop(NamedTempFile::new()?);
-    temp.0.write_all(initial_content.as_bytes())?;
-    temp.0.flush()?;
+    let temp_dir = ShredOnDropDir(tempfile::Builder::new().prefix("envseal-edit-").tempdir()?);
+    let temp_path = temp_dir.0.path().join("secrets.env");
+    {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut temp_file = options.open(&temp_path)?;
+        temp_file.write_all(initial_content.as_bytes())?;
+        temp_file.flush()?;
+    }
 
     let fallback = if cfg!(windows) { "notepad" } else { "nano" };
     let editor_var = std::env::var("VISUAL")
@@ -134,7 +149,8 @@ pub fn cmd_edit(
     };
 
     let mut editor = Command::new(&parts[0]);
-    editor.args(&parts[1..]).arg(temp.0.path());
+    strip_envseal_env(&mut editor);
+    editor.args(&parts[1..]).arg(&temp_path);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -152,17 +168,32 @@ pub fn cmd_edit(
         anyhow::bail!("Editor exited with error status: {status}!!");
     }
 
-    let file = File::open(temp.0.path())?;
-    let updated_content = read_string_limited(file, MAX_VAULT_SIZE, "Edited vault content")?;
-    drop(temp);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(&temp_path)
+        .context("Failed to reopen edited secrets file")?;
+    if !file.metadata()?.is_file() {
+        anyhow::bail!("Edited secrets path is not a regular file");
+    }
+    let updated_content = Zeroizing::new(read_string_limited(
+        file,
+        MAX_VAULT_SIZE,
+        "Edited vault content",
+    )?);
 
-    if updated_content == initial_content {
+    if updated_content.as_str() == initial_content.as_str() {
         eprintln!("No changes made");
         return Ok(());
     }
 
     let parsed = parse_env_lines(&updated_content)?;
-    let new_map: BTreeMap<String, String> = parsed.into_iter().collect();
+    let new_map: BTreeMap<String, Zeroizing<String>> = parsed.into_iter().collect();
     let new_keys: HashSet<&str> = new_map.keys().map(String::as_str).collect();
 
     for key in new_map.keys() {

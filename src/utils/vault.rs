@@ -12,18 +12,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 pub const BASE_TAG: &str = "base";
 pub const LOCAL_GROUP_NAME: &str = "project";
 pub const MAX_SECRET_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
 pub const MAX_VAULT_SIZE: u64 = 64 * 1024 * 1024; // 64 MB
+pub const MAX_TOTAL_DECRYPTED_SIZE: u64 = 64 * 1024 * 1024; // 64 MB
 pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct VaultKeys {
     pub master_dek: Zeroizing<[u8; crypto::KEY_LEN]>,
-    #[zeroize(skip)]
     pub signing_key: SigningKey,
 }
 
@@ -352,7 +351,84 @@ fn matches_key_filter(name: &str, filter: Option<&[&str]>) -> bool {
     filter.is_none_or(|keys| keys.is_empty() || keys.contains(&name))
 }
 
+fn decrypted_size(value: &DecryptedValue) -> u64 {
+    match value {
+        DecryptedValue::Text(text) => text.len() as u64,
+        DecryptedValue::File { bytes, .. } => bytes.len() as u64,
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct TrustStore {
+    vaults: BTreeMap<String, String>,
+}
+
+fn trust_store_path() -> Result<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Ok(override_path) = env::var("ENVSEAL_TEST_TRUST_STORE") {
+        return Ok(PathBuf::from(override_path));
+    }
+    let dirs = ProjectDirs::from("dev", "envseal", "envseal")
+        .ok_or_else(|| anyhow!("Could not determine OS config directory"))?;
+    Ok(dirs.config_dir().join("trusted_vaults.toml"))
+}
+
+fn vault_trust_key(path: &Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical.to_string_lossy().into_owned()
+}
+
 impl Vault {
+    fn verify_trusted_key(&self) -> Result<()> {
+        let Some(path) = &self.file_path else {
+            return Ok(());
+        };
+        let trust_path = trust_store_path()?;
+        let parent = trust_path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let lock_path = Self::lock_path(&trust_path);
+        let lock_file = open_lock(&lock_path)?;
+        lock_file.lock().with_context(|| {
+            format!(
+                "Failed to acquire trust store lock '{}'",
+                lock_path.display()
+            )
+        })?;
+        let result = (|| {
+            let mut store: TrustStore = match fs::read(&trust_path) {
+                Ok(bytes) if bytes.is_empty() => TrustStore::default(),
+                Ok(bytes) => {
+                    let text =
+                        String::from_utf8(bytes).context("Trust store is not valid UTF-8")?;
+                    toml::from_str(&text).context("Trust store is corrupted")?
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => TrustStore::default(),
+                Err(err) => return Err(err.into()),
+            };
+            let key = vault_trust_key(path);
+            let actual = hex::encode(&self.public_key);
+            match store.vaults.get(&key) {
+                Some(pinned) if pinned.eq_ignore_ascii_case(&actual) => Ok(()),
+                Some(_) => anyhow::bail!(
+                    "SEAL TAMPERED: vault key for '{}' does not match the pinned trust anchor",
+                    path.display()
+                ),
+                None => {
+                    store.vaults.insert(key, actual);
+                    let data = toml::to_string_pretty(&store)?;
+                    let mut temp_file = NamedTempFile::new_in(parent)?;
+                    temp_file.write_all(data.as_bytes())?;
+                    temp_file.flush()?;
+                    temp_file.as_file().sync_all()?;
+                    temp_file.persist(&trust_path)?;
+                    Ok(())
+                }
+            }
+        })();
+        let _ = lock_file.unlock();
+        result
+    }
+
     fn signable_bytes(&self) -> Result<Vec<u8>> {
         let sign = SignableVault {
             recipients: &self.recipients,
@@ -371,7 +447,7 @@ impl Vault {
         Ok(())
     }
 
-    pub fn verify_integrity(&self) -> Result<()> {
+    pub fn verify_signature(&self) -> Result<()> {
         let verifying_key = VerifyingKey::from_bytes(self.public_key.as_slice().try_into()?)
             .map_err(|_| anyhow!("Corrupted public key in vault"))?;
         let signature = Signature::from_slice(&self.signature)
@@ -380,6 +456,11 @@ impl Vault {
             .verify(&self.signable_bytes()?, &signature)
             .map_err(|_| anyhow!("SEAL TAMPERED: Ed25519 signature verification failed"))?;
         Ok(())
+    }
+
+    pub fn verify_integrity(&self) -> Result<()> {
+        self.verify_signature()?;
+        self.verify_trusted_key()
     }
 
     pub fn scope_entries(&self, group_name: &str, tag: &str) -> Option<&BTreeMap<String, Entry>> {
@@ -441,6 +522,7 @@ impl Vault {
         };
 
         let mut results = BTreeMap::new();
+        let mut total_size = 0u64;
 
         for (name, (entry, entry_tag)) in target_entries {
             if !matches_key_filter(name, filter_keys) {
@@ -452,7 +534,15 @@ impl Vault {
                 tag_scope_dek.as_ref().unwrap()
             };
             let entry_key = crypto::derive_entry_key(scope_dek, name);
-            results.insert(name.to_string(), entry.decrypt(&entry_key)?);
+            let value = entry.decrypt(&entry_key)?;
+            total_size = total_size.saturating_add(decrypted_size(&value));
+            if total_size > MAX_TOTAL_DECRYPTED_SIZE {
+                anyhow::bail!(
+                    "Decrypted secrets exceed the maximum supported total size of {} MB",
+                    MAX_TOTAL_DECRYPTED_SIZE / (1024 * 1024)
+                );
+            }
+            results.insert(name.to_string(), value);
         }
 
         Ok(results)
@@ -472,6 +562,7 @@ impl Vault {
         let target_entries = self.effective_entries(&group_name, active_tag)?;
 
         let TokenKeyMaterial::GranularKeys(keys_map) = &token_payload.key_material;
+        let mut total_size = 0u64;
 
         for (var_name, (entry, _)) in target_entries {
             if !matches_key_filter(var_name, filter_keys) {
@@ -483,10 +574,17 @@ impl Vault {
                         "Decryption failed for '{var_name}'. Token is revoked or invalid."
                     );
                 }
-                let mut entry_key = [0u8; crypto::KEY_LEN];
+                let mut entry_key = Zeroizing::new([0u8; crypto::KEY_LEN]);
                 entry_key.copy_from_slice(derived_key_bytes.as_slice());
                 match entry.decrypt(&entry_key) {
                     Ok(dec_val) => {
+                        total_size = total_size.saturating_add(decrypted_size(&dec_val));
+                        if total_size > MAX_TOTAL_DECRYPTED_SIZE {
+                            anyhow::bail!(
+                                "Decrypted secrets exceed the maximum supported total size of {} MB",
+                                MAX_TOTAL_DECRYPTED_SIZE / (1024 * 1024)
+                            );
+                        }
                         decrypted_map.insert(var_name.to_string(), dec_val);
                     }
                     Err(_) => {
@@ -625,11 +723,11 @@ impl Vault {
             fs::create_dir_all(parent)?;
         }
 
-        let signing_seed = crypto::generate_dek();
+        let signing_seed = Zeroizing::new(crypto::generate_dek());
         let signing_key = SigningKey::from_bytes(&signing_seed);
 
         let public_key = signing_key.verifying_key().to_bytes().to_vec();
-        let master_dek = crypto::generate_dek();
+        let master_dek = Zeroizing::new(crypto::generate_dek());
 
         let envelope = envelope::wrap_vault_payload(&master_dek, &signing_key, &recipients)?;
 
@@ -655,7 +753,8 @@ impl Vault {
             file_path: Some(path),
         };
         vault.seal_integrity(&signing_key)?;
-        vault.save()
+        vault.save()?;
+        vault.verify_trusted_key()
     }
 
     pub fn load(force_global: bool, pref: Option<&str>) -> Result<Self> {
@@ -747,11 +846,15 @@ impl Vault {
     pub fn save_unlocked(&self) -> Result<()> {
         let path = self.file_path.as_ref().context("Vault path not defined")?;
 
-        // Drop legacy .lock file
+        // Drop legacy empty lock files without touching unrelated files.
         let legacy_lock = path.with_extension("lock");
         let lock_path = Self::lock_path(path);
         if legacy_lock != lock_path {
-            let _ = fs::remove_file(&legacy_lock);
+            if let Ok(meta) = fs::symlink_metadata(&legacy_lock) {
+                if meta.file_type().is_file() && meta.len() == 0 {
+                    let _ = fs::remove_file(&legacy_lock);
+                }
+            }
         }
 
         let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -794,19 +897,24 @@ impl Vault {
 
     pub fn unlock(&self, allow_env: bool) -> Result<VaultKeys> {
         self.verify_integrity()?;
+        self.unlock_verified(allow_env)
+    }
+
+    /// Unlocks after the caller has already verified the signature and trust anchor.
+    pub fn unlock_verified(&self, allow_env: bool) -> Result<VaultKeys> {
         let payload = envelope::unwrap_envelope(&self.envelope, None, allow_env)?;
 
-        let mut master_dek = [0u8; crypto::KEY_LEN];
+        let mut master_dek = Zeroizing::new([0u8; crypto::KEY_LEN]);
         master_dek.copy_from_slice(&payload[..32]);
-        let seed: &[u8; 32] = (&payload[32..64]).try_into().unwrap();
-        let signing_key = SigningKey::from_bytes(seed);
+        let seed = Zeroizing::new(<[u8; 32]>::try_from(&payload[32..64]).unwrap());
+        let signing_key = SigningKey::from_bytes(&seed);
 
         if self.public_key.as_slice() != signing_key.verifying_key().as_bytes() {
             anyhow::bail!("Vault public key does not match unlocked signing key");
         }
 
         Ok(VaultKeys {
-            master_dek: Zeroizing::new(master_dek),
+            master_dek,
             signing_key,
         })
     }
@@ -982,7 +1090,7 @@ impl Vault {
         keys: &VaultKeys,
         group: Option<&str>,
         tag: Option<&str>,
-        entries: &[(String, String)],
+        entries: &[(String, Zeroizing<String>)],
     ) -> Result<()> {
         let group_name = self.resolve_group_name(group)?;
         let active_tag = tag.unwrap_or(BASE_TAG);
@@ -1281,7 +1389,7 @@ impl Vault {
         ttl_seconds: Option<u64>,
         description: Option<&str>,
         filter_keys: Option<&[String]>,
-    ) -> Result<String> {
+    ) -> Result<Zeroizing<String>> {
         let active_tag = tag.unwrap_or(BASE_TAG);
         let scope_str = self.tag_scope(group, active_tag)?;
         let keys = self.generate_token_keys(master_dek, group, tag, filter_keys)?;

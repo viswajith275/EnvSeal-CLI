@@ -2,21 +2,59 @@ pub mod crypto;
 pub mod envelope;
 pub mod git;
 pub mod resolve;
-pub mod session;
 pub mod token;
 pub mod unlock;
 pub mod vault;
 
 use anyhow::{bail, Context, Result};
-use std::borrow::Cow;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Child, ExitStatus};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 use std::time::{Duration, Instant};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
+use zeroize::Zeroizing;
+
+pub const MAX_IDENTITY_FILE_SIZE: u64 = 1024 * 1024; // 1 MB
+
+// Credentials that must never reach a child process, editor, or helper command.
+const SENSITIVE_ENV_VARS: [&str; 3] =
+    ["ENVSEAL_IDENTITY", "ENVSEAL_IDENTITY_FILE", "ENVSEAL_TOKEN"];
+
+pub fn strip_envseal_env(cmd: &mut Command) {
+    for var in SENSITIVE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
+pub fn open_regular_read(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Keep FIFOs/devices from blocking before the regular-file check.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("Failed to open '{}'", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed to inspect '{}'", path.display()))?;
+    if !meta.is_file() {
+        bail!("'{}' is not a regular file", path.display());
+    }
+    Ok(file)
+}
+
+pub fn read_file_string_limited(path: &Path, limit: u64, label: &str) -> Result<String> {
+    let file = open_regular_read(path)
+        .with_context(|| format!("Failed to open {label} '{}'", path.display()))?;
+    read_string_limited(file, limit, &format!("{label} '{}'", path.display()))
+}
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static INSTALL_HANDLER_ONCE: Once = Once::new();
@@ -78,7 +116,7 @@ pub fn wait_for_child(child: &mut Child) -> std::io::Result<ExitStatus> {
 }
 
 fn format_size_limit(limit: u64) -> String {
-    if limit % (1024 * 1024) == 0 {
+    if limit.is_multiple_of(1024 * 1024) {
         format!("{} MB", limit / (1024 * 1024))
     } else if limit % 1024 == 0 {
         format!("{} KB", limit / 1024)
@@ -173,15 +211,51 @@ pub fn read_string_limited<R: Read>(reader: R, limit: u64, label: &str) -> Resul
     Ok(String::from_utf8(bytes)?)
 }
 
+fn shred_file(path: &Path) {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    if let Ok(mut f) = options.open(path) {
+        if let Ok(meta) = f.metadata() {
+            if meta.is_file() {
+                let zeroes = [0u8; 64 * 1024];
+                let mut remaining = meta.len();
+                while remaining > 0 {
+                    let chunk = remaining.min(zeroes.len() as u64) as usize;
+                    if f.write_all(&zeroes[..chunk]).is_err() {
+                        break;
+                    }
+                    remaining -= chunk as u64;
+                }
+                let _ = f.sync_all();
+            }
+        }
+    }
+}
+
 pub struct ShredOnDrop(pub NamedTempFile);
 
 impl Drop for ShredOnDrop {
     fn drop(&mut self) {
-        if let Ok(mut f) = OpenOptions::new().write(true).open(self.0.path()) {
-            if let Ok(meta) = f.metadata() {
-                let zeroes = vec![0u8; meta.len() as usize];
-                let _ = f.write_all(&zeroes);
-                let _ = f.sync_all();
+        shred_file(self.0.path());
+    }
+}
+
+/// Private temp directory; shreds every regular file left behind (including editor swap/backup files).
+pub struct ShredOnDropDir(pub TempDir);
+
+impl Drop for ShredOnDropDir {
+    fn drop(&mut self) {
+        if let Ok(entries) = fs::read_dir(self.0.path()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                    shred_file(&path);
+                }
             }
         }
     }
@@ -197,27 +271,37 @@ pub fn is_valid_env_key(key: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-pub fn format_env_value(value: &str) -> Cow<'_, str> {
-    if value.chars().any(|c| {
-        matches!(
-            c,
-            ' ' | '\t' | '\n' | '\r' | '"' | '\'' | '#' | '$' | '`' | '\\'
-        )
-    }) {
-        Cow::Owned(format!("'{}'", value.replace('\'', "'\\''")))
+pub fn format_env_value(value: &str) -> Zeroizing<String> {
+    // Only leave values unquoted when every character is inert in POSIX shells.
+    let needs_quote = !value.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '+' | ',' | '%' | '=')
+    });
+    let mut out = Zeroizing::new(String::with_capacity(value.len() + 2));
+    if needs_quote {
+        out.push('\'');
+        for c in value.chars() {
+            if c == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(c);
+            }
+        }
+        out.push('\'');
     } else {
-        Cow::Borrowed(value)
+        out.push_str(value);
     }
+    out
 }
 
-fn unquote(v: &str) -> String {
+fn unquote(v: &str) -> Zeroizing<String> {
     let s = v.trim();
     if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
         let inner = &s[1..s.len() - 1];
-        inner.replace("'\\''", "'")
+        Zeroizing::new(inner.replace("'\\''", "'"))
     } else if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
         let inner = &s[1..s.len() - 1];
-        let mut out = String::with_capacity(inner.len());
+        let mut out = Zeroizing::new(String::with_capacity(inner.len()));
         let mut chars = inner.chars().peekable();
         while let Some(c) = chars.next() {
             if c == '\\' {
@@ -239,11 +323,11 @@ fn unquote(v: &str) -> String {
         }
         out
     } else {
-        s.to_string()
+        Zeroizing::new(s.to_string())
     }
 }
 
-pub fn parse_env_lines(raw: &str) -> Result<Vec<(String, String)>> {
+pub fn parse_env_lines(raw: &str) -> Result<Vec<(String, Zeroizing<String>)>> {
     let mut entries = Vec::new();
     let mut lines = raw.lines().peekable();
     let mut line_no = 0usize;
@@ -263,7 +347,7 @@ pub fn parse_env_lines(raw: &str) -> Result<Vec<(String, String)>> {
             eprintln!("Warning: skipping invalid key '{key}' on line {line_no}.");
             continue;
         }
-        let mut val_str = v.trim().to_string();
+        let mut val_str = Zeroizing::new(v.trim().to_string());
 
         let starts_single =
             val_str.starts_with('\'') && (!val_str.ends_with('\'') || val_str.len() == 1);

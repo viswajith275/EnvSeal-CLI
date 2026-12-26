@@ -19,6 +19,10 @@ fn envseal_cmd(dir: &Path) -> Command {
     cmd.env_remove("ENVSEAL_TEST_PATH");
     cmd.env_remove("ENVSEAL_IDENTITY");
     cmd.env_remove("ENVSEAL_TOKEN");
+    cmd.env(
+        "ENVSEAL_TEST_TRUST_STORE",
+        dir.join(".envseal_test_trust.toml"),
+    );
     cmd
 }
 
@@ -972,11 +976,68 @@ fn test_branch_binding_and_precommit_shield() {
 
     // Verify pre-commit rejects plaintext .env and accepts .envseal
     let script = fs::read_to_string(&hook).unwrap();
-    assert!(script.contains("grep -v -E '(\\.envseal|\\.example|\\.sample|\\.template|\\.dist)"));
+    assert!(script.contains("grep -ivE '(\\.envseal|\\.example|\\.sample|\\.template|\\.dist)"));
+
+    #[cfg(unix)]
+    {
+        let unicode_dir = p.join("dír");
+        fs::create_dir_all(&unicode_dir).unwrap();
+        let env_file = unicode_dir.join(".env");
+        fs::write(&env_file, "SECRET=plaintext").unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(p)
+            .args(["add", "dír/.env"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(!std::process::Command::new(&hook)
+            .current_dir(p)
+            .status()
+            .unwrap()
+            .success());
+
+        assert!(std::process::Command::new("git")
+            .current_dir(p)
+            .args(["reset", "--", "dír/.env"])
+            .status()
+            .unwrap()
+            .success());
+        fs::remove_file(&env_file).unwrap();
+        let upper_file = unicode_dir.join(".ENV");
+        fs::write(&upper_file, "SECRET=plaintext").unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(p)
+            .args(["add", "dír/.ENV"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(!std::process::Command::new(&hook)
+            .current_dir(p)
+            .status()
+            .unwrap()
+            .success());
+    }
 
     // Verify GitHub prefix routing syntax
     let target = "@torvalds";
     assert_eq!(target.strip_prefix('@'), Some("torvalds"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_git_setup_rejects_symlinked_gitignore() {
+    let dir = tempdir().unwrap();
+    let p = dir.path();
+    let victim = p.join("victim.txt");
+    fs::write(&victim, "preserve").unwrap();
+    std::os::unix::fs::symlink(&victim, p.join(".gitignore")).unwrap();
+
+    envseal_cmd(p)
+        .args(["git-setup", "--init"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not a regular file"));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "preserve");
 }
 
 /// Isolated test harness providing both a local project directory and a mock OS config directory.
@@ -1137,11 +1198,16 @@ fn test_cli_selective_override_skips_unrequested_corrupt_global_entry() {
         .success();
     let global_path = find_file_recursive(&harness.config_dir, "seal-encrypted.toml")
         .expect("global vault not found");
-    let (mut global_vault, signing_key) = create_fixture_vault_with_key(
-        &global_path,
-        Some(&harness.recipient_pub),
-        &[("GOOD_KEY", "global-good"), ("BROKEN_KEY", "global-broken")],
-    );
+    std::env::set_var("ENVSEAL_IDENTITY", &harness.identity_sec);
+    let mut global_vault = Vault::load_from_file(&global_path).unwrap();
+    let keys = global_vault.unlock(true).unwrap();
+    std::env::remove_var("ENVSEAL_IDENTITY");
+    global_vault
+        .set_entry(&keys, Some("project"), None, "GOOD_KEY", "global-good")
+        .unwrap();
+    global_vault
+        .set_entry(&keys, Some("project"), None, "BROKEN_KEY", "global-broken")
+        .unwrap();
     global_vault
         .entries
         .get_mut("project")
@@ -1150,7 +1216,7 @@ fn test_cli_selective_override_skips_unrequested_corrupt_global_entry() {
         .get_mut("BROKEN_KEY")
         .unwrap()
         .ciphertext[0] ^= 0xff;
-    global_vault.seal_integrity(&signing_key).unwrap();
+    global_vault.seal_integrity(&keys.signing_key).unwrap();
     global_vault.save().unwrap();
 
     create_fixture_vault(
@@ -2372,4 +2438,135 @@ fn test_cli_identity_file_is_protected_and_tightened() {
         fs::read_to_string(&id_path).unwrap(),
         "not a valid age identity\n"
     );
+}
+
+#[test]
+fn test_cli_load_rejects_cmd_metacharacters_and_export_quotes_values() {
+    let temp = tempdir().expect("Failed to create tempdir");
+    let temp_path = temp.path();
+    let vault_file = temp_path.join(".envseal");
+    create_fixture_vault(
+        &vault_file,
+        None,
+        &[
+            ("SAFE", "ok"),
+            ("CMDVAL", "x\" & calc & rem \""),
+            ("EXPORTVAL", "a;id $(echo pwn)"),
+        ],
+    );
+
+    let mut load_cmd = envseal_cmd(temp_path);
+    load_cmd
+        .arg("load")
+        .env("SHELL", "cmd.exe")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("set \"SAFE=ok\""))
+        .stdout(predicate::str::contains("CMDVAL").not())
+        .stderr(predicate::str::contains("Skipping 'CMDVAL'"));
+
+    let export_file = temp_path.join("exported.env");
+    let mut export_cmd = envseal_cmd(temp_path);
+    export_cmd
+        .arg("export")
+        .arg("-o")
+        .arg(&export_file)
+        .assert()
+        .success();
+    let contents = fs::read_to_string(&export_file).unwrap();
+    assert!(contents.contains("SAFE=ok\n"));
+    assert!(contents.contains("EXPORTVAL='a;id $(echo pwn)'\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_run_and_edit_strip_envseal_credentials() {
+    let harness = OverlayTestHarness::new();
+    harness
+        .cmd()
+        .args(["init", "-l", "-r", &harness.recipient_pub])
+        .assert()
+        .success();
+    harness
+        .cmd()
+        .args(["set", "SAFE_KEY"])
+        .write_stdin("val")
+        .assert()
+        .success();
+
+    let token_out = harness
+        .cmd()
+        .args(["token", "SAFE_KEY"])
+        .output()
+        .expect("token command");
+    assert!(
+        token_out.status.success(),
+        "token failed: {}",
+        String::from_utf8_lossy(&token_out.stderr)
+    );
+    let token = String::from_utf8(token_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+
+    harness
+        .cmd()
+        .env("ENVSEAL_TOKEN", &token)
+        .env("ENVSEAL_IDENTITY_FILE", "/tmp/should-not-leak")
+        .args([
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s|%s' \"${ENVSEAL_IDENTITY-unset}\" \"${ENVSEAL_IDENTITY_FILE-unset}\" \"${ENVSEAL_TOKEN-unset}\" \"${SAFE_KEY-unset}\"",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("unset|unset|unset|val"));
+
+    let editor = write_edit_script(
+        &harness,
+        "env_check_editor.sh",
+        r#"if [ -n "${ENVSEAL_IDENTITY:-}${ENVSEAL_IDENTITY_FILE:-}${ENVSEAL_TOKEN:-}" ]; then exit 42; fi"#,
+    );
+    harness
+        .cmd()
+        .env("EDITOR", editor.to_str().unwrap())
+        .env("ENVSEAL_TOKEN", &token)
+        .env("ENVSEAL_IDENTITY_FILE", "/tmp/should-not-leak")
+        .arg("edit")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("No changes made"));
+}
+
+#[test]
+fn test_cli_merge_rejects_untrusted_fast_forward_key() {
+    let temp = tempdir().expect("Failed to create tempdir");
+    let temp_path = temp.path();
+    let base_path = temp_path.join("base.envseal");
+    let ours_path = temp_path.join("ours.envseal");
+    let theirs_path = temp_path.join("theirs.envseal");
+
+    create_fixture_vault(&base_path, None, &[("COMMON", "initial")]);
+    fs::copy(&base_path, &ours_path).unwrap();
+    create_fixture_vault(&theirs_path, None, &[("COMMON", "initial")]);
+    let theirs_before = fs::read(&theirs_path).unwrap();
+    let ours_before = fs::read(&ours_path).unwrap();
+
+    envseal_cmd(temp_path)
+        .args([
+            "merge",
+            "--base",
+            base_path.to_str().unwrap(),
+            "--ours",
+            ours_path.to_str().unwrap(),
+            "--theirs",
+            theirs_path.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("untrusted key"));
+    assert_eq!(fs::read(&ours_path).unwrap(), ours_before);
+    assert_eq!(fs::read(&theirs_path).unwrap(), theirs_before);
 }

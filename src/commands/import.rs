@@ -1,9 +1,9 @@
 use crate::utils::parse_env_lines;
 use crate::utils::vault::{Vault, MAX_SECRET_FILE_SIZE};
-use crate::utils::{read_string_limited, unlock};
+use crate::utils::{open_regular_read, read_string_limited, unlock};
 use anyhow::{Context, Result};
-use std::fs::File;
 use std::io::stdin;
+use zeroize::Zeroizing;
 
 pub fn cmd_import(
     group: Option<&str>,
@@ -13,10 +13,10 @@ pub fn cmd_import(
     pref: Option<&str>,
     allow_env: bool,
 ) -> Result<()> {
-    let raw = if file_path == "-" {
+    let raw = Zeroizing::new(if file_path == "-" {
         read_string_limited(stdin(), MAX_SECRET_FILE_SIZE, "Import input")?
     } else {
-        let file = File::open(file_path)
+        let file = open_regular_read(std::path::Path::new(file_path))
             .with_context(|| format!("Failed to read import file '{}'", file_path))?;
         read_string_limited(
             file,
@@ -24,7 +24,7 @@ pub fn cmd_import(
             &format!("Import file '{file_path}'"),
         )
         .with_context(|| format!("Failed to read import file '{}'", file_path))?
-    };
+    });
     let parsed = parse_env_lines(&raw)?;
     let (mut vault, _lock) = Vault::load_for_update(global, pref)?;
     let master_keys = unlock::sudo_unlock(&vault, Some("import"), allow_env)?;

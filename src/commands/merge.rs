@@ -1,6 +1,8 @@
 use crate::cli::MergeStrategy;
-use crate::utils::vault::{DecryptedValue, Vault, BASE_TAG, LOCAL_GROUP_NAME, MAX_VAULT_SIZE};
-use crate::utils::{crypto, read_bytes_limited, unlock};
+use crate::utils::vault::{
+    DecryptedValue, Vault, BASE_TAG, LOCAL_GROUP_NAME, MAX_TOTAL_DECRYPTED_SIZE, MAX_VAULT_SIZE,
+};
+use crate::utils::{crypto, read_bytes_limited, strip_envseal_env};
 use anyhow::{anyhow, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -21,10 +23,9 @@ fn resolve_strategy(cli_strategy: &MergeStrategy) -> MergeStrategy {
         return *cli_strategy;
     }
 
-    if let Ok(output) = Command::new("git")
-        .args(["config", "envseal.merge.strategy"])
-        .output()
-    {
+    let mut git_cmd = Command::new("git");
+    strip_envseal_env(&mut git_cmd);
+    if let Ok(output) = git_cmd.args(["config", "envseal.merge.strategy"]).output() {
         if output.status.success() {
             let config_val = String::from_utf8_lossy(&output.stdout);
             if let Some(strategy) = parse_strategy_string(&config_val) {
@@ -99,6 +100,12 @@ pub fn cmd_merge(
         )
     })?;
 
+    let ours_vault = Vault::load_from_file(ours_path)
+        .context("Failed to load current branch (ours) vault from Git")?;
+    ours_vault
+        .verify_integrity()
+        .context("Current 'ours' vault signature check failed!")?;
+
     if ours_bytes == theirs_bytes {
         eprintln!("[envseal] Vaults on both branches are identical. No merge required.");
         return Ok(());
@@ -118,8 +125,11 @@ pub fn cmd_merge(
         let theirs_vault = Vault::load_from_file(theirs_path)
             .context("Failed to load incoming vault for fast-forward")?;
         theirs_vault
-            .verify_integrity()
+            .verify_signature()
             .context("Incoming vault integrity verification failed!")?;
+        if theirs_vault.public_key != ours_vault.public_key {
+            anyhow::bail!("Incoming vault is signed by an untrusted key; refusing fast-forward");
+        }
         fs::copy(theirs_path, ours_path).with_context(|| {
             format!("Failed to copy incoming vault to '{}'", ours_path.display())
         })?;
@@ -128,20 +138,20 @@ pub fn cmd_merge(
 
     let base_vault = Vault::load_from_file(base_path)
         .context("Failed to load ancestor (base) vault from Git")?;
-    let ours_vault = Vault::load_from_file(ours_path)
-        .context("Failed to load current branch (ours) vault from Git")?;
     let theirs_vault = Vault::load_from_file(theirs_path)
         .context("Failed to load incoming branch (theirs) vault from Git")?;
 
     base_vault
-        .verify_integrity()
+        .verify_signature()
         .context("Ancestor 'base' vault signature check failed!")?;
-    ours_vault
-        .verify_integrity()
-        .context("Current 'ours' vault signature check failed!")?;
     theirs_vault
-        .verify_integrity()
+        .verify_signature()
         .context("Incoming 'theirs' vault signature check failed!")?;
+    if base_vault.public_key != ours_vault.public_key
+        || theirs_vault.public_key != ours_vault.public_key
+    {
+        anyhow::bail!("Merge inputs are not signed by the trusted vault key");
+    }
 
     if ours_vault.recipients == theirs_vault.recipients
         && ours_vault.envelope == theirs_vault.envelope
@@ -152,9 +162,15 @@ pub fn cmd_merge(
         return Ok(());
     }
 
-    let ours_keys = unlock::sudo_unlock(&ours_vault, Some("current branch 'ours'"), true)?;
-    let base_keys = unlock::sudo_unlock(&base_vault, Some("ancestor 'base'"), true)?;
-    let theirs_keys = unlock::sudo_unlock(&theirs_vault, Some("incoming branch 'theirs'"), true)?;
+    let ours_keys = ours_vault
+        .unlock_verified(true)
+        .context("Failed to unlock vault for 'current branch 'ours'' !!")?;
+    let base_keys = base_vault
+        .unlock_verified(true)
+        .context("Failed to unlock vault for 'ancestor 'base'' !!")?;
+    let theirs_keys = theirs_vault
+        .unlock_verified(true)
+        .context("Failed to unlock vault for 'incoming branch 'theirs'' !!")?;
 
     let ours_state = (
         &ours_vault.recipients,
@@ -386,8 +402,6 @@ pub fn cmd_merge(
     result_vault.seal_integrity(&result_keys.signing_key)?;
     result_vault.save()?;
 
-    let _ = fs::remove_file(format!("{}.lock", ours_path.display()));
-
     eprintln!(
         "[envseal] Successfully merged and resealed vault at '{}'",
         ours_path.display()
@@ -407,10 +421,23 @@ fn fetch_scope_map(
         return Ok(map);
     };
     let scope_dek = crypto::derive_scope_dek(master_dek, group_name, scope_tag);
+    let mut total_size = 0u64;
 
     for (k, entry) in entries {
         let entry_key = crypto::derive_entry_key(&scope_dek, k);
-        map.insert(k.clone(), entry.decrypt(&entry_key)?);
+        let value = entry.decrypt(&entry_key)?;
+        let size = match &value {
+            DecryptedValue::Text(text) => text.len() as u64,
+            DecryptedValue::File { bytes, .. } => bytes.len() as u64,
+        };
+        total_size = total_size.saturating_add(size);
+        if total_size > MAX_TOTAL_DECRYPTED_SIZE {
+            anyhow::bail!(
+                "Decrypted merge inputs exceed the maximum supported total size of {} MB",
+                MAX_TOTAL_DECRYPTED_SIZE / (1024 * 1024)
+            );
+        }
+        map.insert(k.clone(), value);
     }
 
     Ok(map)

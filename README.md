@@ -468,7 +468,6 @@ For a typical student or small-team codebase, the trade-off is easy: you're givi
 | `list`      | `envseal list [-g GROUP] [-t TAG] [--groups \| --tags]`            | List key names, groups, or tags without revealing values (alias: `ls`). |
 | `link`      | `envseal link GROUP`                                               | Bind a global vault group to the current directory.    |
 | `remove`    | `envseal remove [-g GROUP] [-t TAG] [--force] [KEY]`               | Delete a key, tag, or group (alias: `rm`).             |
-| `clear`     | `envseal clear`                                                    | Wipe cached master keys from the OS keyring session.   |
 | `edit`      | `envseal edit [-g GROUP] [-t TAG]`                                 | Edit key/value pairs in your default editor.           |
 
 </details>
@@ -738,7 +737,7 @@ rm -f /usr/local/bin/envseal ~/.local/bin/envseal
 winget uninstall --id viswajith275.envseal -e
 ```
 
-After uninstalling you may also want to remove any leftover `.envseal` files from your projects and clear the OS keyring cache with `envseal clear` (if the binary is still briefly available).
+After uninstalling you may also want to remove any leftover `.envseal` files from your projects and delete any cached `envseal` entries from your OS keyring.
 
 ---
 

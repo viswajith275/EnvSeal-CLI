@@ -115,12 +115,6 @@ pub enum Commands {
         init: bool,
     },
 
-    /// Clear cached session keys from the OS keyring
-    ///
-    /// Securely wipes the cached vault keys so the next operation must unlock
-    /// the vault again.
-    Clear,
-
     /// Link a variable group as default for the current directory
     ///
     /// Eliminates the need to pass `--group` on subsequent commands in this folder.

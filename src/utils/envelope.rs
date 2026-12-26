@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 use super::crypto::KEY_LEN;
+use super::{read_file_string_limited, MAX_IDENTITY_FILE_SIZE};
 
 fn home_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
@@ -25,7 +26,13 @@ pub fn get_or_create_default_recipient() -> Result<String> {
         for name in &["id_ed25519.pub", "id_rsa.pub"] {
             let pub_path = home.join(".ssh").join(name);
             if pub_path.exists() {
-                return Ok(fs::read_to_string(pub_path)?.trim().to_string());
+                return Ok(read_file_string_limited(
+                    &pub_path,
+                    MAX_IDENTITY_FILE_SIZE,
+                    "SSH public key",
+                )?
+                .trim()
+                .to_string());
             }
         }
     }
@@ -35,7 +42,7 @@ pub fn get_or_create_default_recipient() -> Result<String> {
         .ok_or_else(|| anyhow!("Could not determine OS config directory"))?;
 
     if id_path.exists() {
-        let contents = fs::read_to_string(&id_path)?;
+        let contents = read_file_string_limited(&id_path, MAX_IDENTITY_FILE_SIZE, "identity file")?;
         for line in contents.lines() {
             let trimmed = line.trim();
             if let Ok(id) = trimmed.parse::<age::x25519::Identity>() {
@@ -90,11 +97,18 @@ pub fn get_or_create_default_recipient() -> Result<String> {
     Ok(pubkey)
 }
 
+fn is_safe_identity_path(path: &std::path::Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_IDENTITY_FILE_SIZE)
+}
+
 /// Loads identities from each file independently so one malformed or unsupported key file cannot hide valid identities from the other files.
 pub fn read_identity_files(files: &[String]) -> Vec<Box<dyn age::Identity>> {
     let mut identities: Vec<Box<dyn age::Identity>> = Vec::new();
     let mut stdin_guard = age::cli_common::StdinGuard::new(false);
     for file in files {
+        if !is_safe_identity_path(std::path::Path::new(file)) {
+            continue;
+        }
         if let Ok(discovered) =
             age::cli_common::read_identities(vec![file.clone()], None, &mut stdin_guard)
         {
@@ -116,7 +130,7 @@ pub fn discover_default_identities(allow_env: bool) -> Vec<Box<dyn age::Identity
         }
         if let Ok(path) = std::env::var("ENVSEAL_IDENTITY_FILE") {
             let p = PathBuf::from(path);
-            if p.exists() {
+            if p.exists() && is_safe_identity_path(&p) {
                 files.push(p.display().to_string());
             }
         }
@@ -124,14 +138,14 @@ pub fn discover_default_identities(allow_env: bool) -> Vec<Box<dyn age::Identity
 
     if let Some(home) = home_dir() {
         for candidate in &[home.join(".ssh/id_ed25519"), home.join(".ssh/id_rsa")] {
-            if candidate.exists() {
+            if candidate.exists() && is_safe_identity_path(candidate) {
                 files.push(candidate.display().to_string());
             }
         }
     }
 
     if let Some(id_path) = envseal_identity_path() {
-        if id_path.exists() {
+        if id_path.exists() && is_safe_identity_path(&id_path) {
             files.push(id_path.display().to_string());
         }
     }
@@ -181,7 +195,7 @@ pub fn wrap_vault_payload(
     signing_key: &SigningKey,
     recipients: &[String],
 ) -> Result<String> {
-    let mut payload = [0u8; 64];
+    let mut payload = Zeroizing::new([0u8; 64]);
     payload[..32].copy_from_slice(master_dek);
     payload[32..].copy_from_slice(signing_key.to_bytes().as_slice());
     wrap_envelope(&payload, recipients)

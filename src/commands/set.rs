@@ -51,23 +51,24 @@ pub fn cmd_set(
         return Ok(());
     }
 
-    let secret = Zeroizing::new(if stdin().is_terminal() {
-        rpassword::prompt_password(format!("value for {key}: "))?
+    let secret = if stdin().is_terminal() {
+        Zeroizing::new(rpassword::prompt_password(format!("value for {key}: "))?)
     } else {
-        let mut buf = String::new();
+        let mut buf = Zeroizing::new(String::new());
         stdin()
             .take(MAX_STDIN_BUF_SIZE + 1)
             .read_to_string(&mut buf)?;
-        let trimmed = buf.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed.len() as u64 > MAX_STDIN_BUF_SIZE {
+        let trimmed_len = buf.trim_end_matches(&['\r', '\n'][..]).len();
+        if trimmed_len as u64 > MAX_STDIN_BUF_SIZE {
             anyhow::bail!(
                 "Text exceeds the maximum supported size of {} KB",
                 MAX_STDIN_BUF_SIZE / 1024
             );
         }
-        trimmed.to_string()
-    });
-    vault.set_entry(&master_keys, group, tag, key, &secret)?;
+        buf.truncate(trimmed_len);
+        buf
+    };
+    vault.set_entry(&master_keys, group, tag, key, secret.as_str())?;
     vault.validate_bindings()?;
     vault.save_unlocked()?;
 

@@ -1,6 +1,9 @@
 use crate::cli::OverrideArgs;
 use crate::utils::vault::DecryptedValue;
-use crate::utils::{install_interrupt_handler, resolve, vault::Vault, wait_for_child, ShredOnDrop};
+use crate::utils::{
+    install_interrupt_handler, resolve, strip_envseal_env, vault::Vault, wait_for_child,
+    ShredOnDrop,
+};
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::process::Command;
@@ -36,7 +39,7 @@ pub fn cmd_run(
         &vault,
         group,
         auto_tag.as_deref(),
-        token_str.as_deref(),
+        token_str.as_ref().map(|t| t.as_str()),
         allow_env,
         Some(&override_val),
         None,
@@ -46,6 +49,8 @@ pub fn cmd_run(
 
     if clear {
         child.env_clear();
+    } else {
+        strip_envseal_env(&mut child);
     }
 
     child.args(&command[1..]);

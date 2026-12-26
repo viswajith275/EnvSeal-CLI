@@ -5,16 +5,16 @@ mod vault_integration_tests {
     use envseal::utils::envelope;
     use envseal::utils::is_valid_env_key;
     use envseal::utils::resolve;
-    use envseal::utils::session::{CachedKeys, SessionManager};
     use envseal::utils::token::TokenManager;
     use envseal::utils::vault::{
         DecryptedValue, Entry, Group, Vault, BASE_TAG, LOCAL_GROUP_NAME, MAX_SECRET_FILE_SIZE,
     };
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::env;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::{Mutex, MutexGuard};
+    use std::time::{SystemTime, UNIX_EPOCH};
     use tempfile::{tempdir, TempDir};
     use zeroize::Zeroizing;
 
@@ -40,7 +40,9 @@ mod vault_integration_tests {
             let recipient = id.to_public().to_string();
             let identity_secret = id.to_string().expose_secret().to_string();
 
+            let trust_path = temp_dir.path().join("trusted_vaults.toml");
             env::set_var("ENVSEAL_TEST_PATH", vault_path.to_str().unwrap());
+            env::set_var("ENVSEAL_TEST_TRUST_STORE", &trust_path);
             env::set_var("ENVSEAL_IDENTITY", &identity_secret);
 
             Self {
@@ -55,6 +57,7 @@ mod vault_integration_tests {
     impl Drop for TestEnv {
         fn drop(&mut self) {
             env::remove_var("ENVSEAL_TEST_PATH");
+            env::remove_var("ENVSEAL_TEST_TRUST_STORE");
             env::remove_var("ENVSEAL_IDENTITY");
             env::remove_var("ENVSEAL_TOKEN");
         }
@@ -74,6 +77,37 @@ mod vault_integration_tests {
             .unwrap_err()
             .to_string()
             .contains("already exists"));
+    }
+
+    #[test]
+    fn test_vault_key_replacement_rejected_by_trust_anchor() {
+        let env = TestEnv::new(".envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+
+        let attacker_seed = crypto::generate_dek();
+        let attacker_signing = ed25519_dalek::SigningKey::from_bytes(&attacker_seed);
+        let attacker_master = crypto::generate_dek();
+        let envelope = envelope::wrap_vault_payload(
+            &attacker_master,
+            &attacker_signing,
+            &[env.recipient.clone()],
+        )
+        .unwrap();
+        let mut attacker = Vault {
+            recipients: vec![env.recipient.clone()],
+            envelope,
+            public_key: attacker_signing.verifying_key().to_bytes().to_vec(),
+            signature: vec![],
+            link_index: BTreeMap::new(),
+            entries: BTreeMap::new(),
+            file_path: Some(env.vault_path.clone()),
+        };
+        attacker.seal_integrity(&attacker_signing).unwrap();
+        attacker.save().unwrap();
+
+        let loaded = Vault::load(false, None).unwrap();
+        let err = loaded.unlock(true).unwrap_err().to_string();
+        assert!(err.contains("trust anchor"), "unexpected error: {err}");
     }
 
     #[test]
@@ -394,7 +428,7 @@ mod vault_integration_tests {
             &vault,
             None,
             Some("prod"),
-            loaded.as_deref(),
+            loaded.as_ref().map(|t| t.as_str()),
             false,
             None,
             None,
@@ -733,36 +767,6 @@ mod vault_integration_tests {
     }
 
     #[test]
-    fn test_session_manager_lifecycle_and_clearing() {
-        let test_scope = "test_memory_session_scope";
-        let dummy_dek = [0x42u8; crypto::KEY_LEN];
-        let dummy_seed = [0x24u8; crypto::KEY_LEN];
-        if SessionManager::cache_keys(
-            test_scope,
-            CachedKeys::Master {
-                dek: dummy_dek,
-                seed: dummy_seed,
-            },
-        )
-        .is_err()
-        {
-            return;
-        }
-
-        if let Ok(Some(active)) = SessionManager::get_active_keys(test_scope) {
-            match active {
-                CachedKeys::Master { dek, seed } => {
-                    assert_eq!(dek, dummy_dek);
-                    assert_eq!(seed, dummy_seed);
-                }
-            }
-            SessionManager::clear_session(test_scope).unwrap();
-            let cleared = SessionManager::get_active_keys(test_scope).unwrap();
-            assert!(cleared.is_none());
-        }
-    }
-
-    #[test]
     fn test_crypto_primitives_roundtrip_and_domain_separation() {
         let key = crypto::generate_dek();
         let plaintext = b"secret-cryptographic-payload";
@@ -900,7 +904,7 @@ mod vault_integration_tests {
     }
 
     #[test]
-    fn test_session_cache_preserves_signature_integrity_verification() {
+    fn test_sudo_unlock_fresh_verification_rejects_tampered_vault() {
         let env = TestEnv::new(".envseal");
         Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
         let mut vault = Vault::load(false, None).unwrap();
@@ -910,15 +914,11 @@ mod vault_integration_tests {
             .unwrap();
         vault.save().unwrap();
 
-        // 1. Warm the session cache via sudo_unlock
+        // 1. Unlock works before tampering
         let initial_unlock = envseal::utils::unlock::sudo_unlock(&vault, None, true);
         assert!(initial_unlock.is_ok());
 
-        // 2. Verify cached keys are active
-        let scope = vault.master_scope();
-        assert!(SessionManager::get_active_keys(&scope).unwrap().is_some());
-
-        // 3. Tamper with the vault on disk by modifying ciphertext without updating signature
+        // 2. Tamper with the vault on disk by modifying ciphertext without updating signature
         vault.entries.get_mut("project").unwrap().base.insert(
             "MALICIOUS_KEY".to_string(),
             Entry {
@@ -931,19 +931,17 @@ mod vault_integration_tests {
         );
         vault.save().unwrap();
 
-        // 4. Reload the tampered vault
+        // 3. Reload the tampered vault
         let tampered_vault = Vault::load(false, None).unwrap();
 
-        // 5. sudo_unlock must reject the tampered vault even with warm cache!
+        // 4. sudo_unlock must reject the tampered vault
         let result = envseal::utils::unlock::sudo_unlock(&tampered_vault, None, true);
         assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
+        let err_msg = format!("{:#}", result.unwrap_err());
         assert!(
             err_msg.contains("signature verification failed") || err_msg.contains("SEAL TAMPERED"),
             "Expected tamper error, got: {err_msg}"
         );
-
-        let _ = SessionManager::clear_session(&scope);
     }
 
     #[test]
@@ -964,20 +962,30 @@ line b"
 export EXPORTED_VAR='exported value'
 "#;
 
-        let parsed: HashMap<String, String> = parse_env_lines(raw).unwrap().into_iter().collect();
-        assert_eq!(parsed.get("NORMAL_KEY").unwrap(), "simple_value");
-        assert_eq!(parsed.get("QUOTED_KEY").unwrap(), "single quoted");
-        assert_eq!(parsed.get("BASH_ESCAPED_KEY").unwrap(), "can't stop");
+        let parsed: HashMap<String, Zeroizing<String>> =
+            parse_env_lines(raw).unwrap().into_iter().collect();
+        assert_eq!(parsed.get("NORMAL_KEY").unwrap().as_str(), "simple_value");
+        assert_eq!(parsed.get("QUOTED_KEY").unwrap().as_str(), "single quoted");
         assert_eq!(
-            parsed.get("DOUBLE_QUOTED").unwrap(),
+            parsed.get("BASH_ESCAPED_KEY").unwrap().as_str(),
+            "can't stop"
+        );
+        assert_eq!(
+            parsed.get("DOUBLE_QUOTED").unwrap().as_str(),
             "hello \"world\" \n test"
         );
         assert_eq!(
-            parsed.get("MULTILINE_SINGLE").unwrap(),
+            parsed.get("MULTILINE_SINGLE").unwrap().as_str(),
             "first line\nsecond line\nthird line"
         );
-        assert_eq!(parsed.get("MULTILINE_DOUBLE").unwrap(), "line a\nline b");
-        assert_eq!(parsed.get("EXPORTED_VAR").unwrap(), "exported value");
+        assert_eq!(
+            parsed.get("MULTILINE_DOUBLE").unwrap().as_str(),
+            "line a\nline b"
+        );
+        assert_eq!(
+            parsed.get("EXPORTED_VAR").unwrap().as_str(),
+            "exported value"
+        );
     }
 
     fn fixture_path(name: &str) -> PathBuf {
@@ -1262,11 +1270,13 @@ export EXPORTED_VAR='exported value'
         let loaded = resolve::load_token(Some(token_path.to_str().unwrap()))
             .unwrap()
             .unwrap();
-        assert_eq!(loaded, token);
+        assert_eq!(loaded.as_str(), token.as_str());
 
-        let payload =
-            TokenManager::verify_and_extract(&loaded, &signing_key.verifying_key().to_bytes())
-                .unwrap();
+        let payload = TokenManager::verify_and_extract(
+            loaded.as_str(),
+            &signing_key.verifying_key().to_bytes(),
+        )
+        .unwrap();
         assert_eq!(payload.scope, "test_scope");
     }
 
@@ -1386,6 +1396,87 @@ export EXPORTED_VAR='exported value'
             .to_string();
         assert!(err.contains("Token file"));
         assert!(err.contains("not found"));
+    }
+
+    #[test]
+    fn test_load_token_path_errors_cover_prefixed_and_dotted_paths() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let prefixed = format!("envseal_missing_{unique}/token");
+        let err = resolve::load_token(Some(&prefixed))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Token file"));
+        assert!(err.contains("not found"));
+
+        let dotted = format!("missing_{unique}.token.bak.old");
+        let err = resolve::load_token(Some(&dotted)).unwrap_err().to_string();
+        assert!(err.contains("Token file"));
+        assert!(err.contains("not found"));
+    }
+
+    #[test]
+    fn test_load_token_rejects_empty_and_non_regular_inputs() {
+        let err = resolve::load_token(Some("   ")).unwrap_err().to_string();
+        assert!(err.contains("Token input is empty"));
+
+        let temp = tempdir().unwrap();
+        let err = resolve::load_token(Some(temp.path().to_str().unwrap()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.to_lowercase().contains("token file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_load_token_rejects_device_file() {
+        let err = resolve::load_token(Some("/dev/null"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a regular file"));
+    }
+
+    #[test]
+    fn test_save_preserves_nonempty_legacy_lock_file() {
+        let env = TestEnv::new(".prod.envseal");
+        Vault::init(vec![env.recipient.clone()], true, false, None).unwrap();
+        let mut vault = Vault::load(false, None).unwrap();
+        let keys = vault.unlock(true).unwrap();
+        let legacy_lock = env.vault_path.with_extension("lock");
+        assert_ne!(legacy_lock, Vault::lock_path(&env.vault_path));
+
+        fs::write(&legacy_lock, b"important").unwrap();
+        vault
+            .set_entry(&keys, None, None, "SAVE_KEY", "value")
+            .unwrap();
+        vault.save().unwrap();
+        assert_eq!(fs::read(&legacy_lock).unwrap(), b"important");
+
+        fs::write(&legacy_lock, b"").unwrap();
+        vault
+            .set_entry(&keys, None, None, "SAVE_KEY_2", "value")
+            .unwrap();
+        vault.save().unwrap();
+        assert!(!legacy_lock.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_shred_on_drop_does_not_follow_symlinks() {
+        use envseal::utils::ShredOnDrop;
+
+        let temp = tempdir().unwrap();
+        let victim = temp.path().join("victim.txt");
+        fs::write(&victim, b"preserve").unwrap();
+        let temp_file = tempfile::NamedTempFile::new_in(temp.path()).unwrap();
+        let path = temp_file.path().to_path_buf();
+        let shred = ShredOnDrop(temp_file);
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        drop(shred);
+        assert_eq!(fs::read(&victim).unwrap(), b"preserve");
     }
 
     #[test]

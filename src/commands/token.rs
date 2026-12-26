@@ -51,7 +51,7 @@ pub fn cmd_token(
         );
     } else {
         eprintln!("Token generated successfully. Pass via ENVSEAL_TOKEN or --token\n");
-        println!("{token_string}");
+        println!("{}", token_string.as_str());
     }
 
     Ok(())

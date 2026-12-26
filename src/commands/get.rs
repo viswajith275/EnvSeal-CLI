@@ -26,7 +26,7 @@ pub fn cmd_get(
         &vault,
         group,
         auto_tag.as_deref(),
-        token_str.as_deref(),
+        token_str.as_ref().map(|t| t.as_str()),
         allow_env,
         None,
         Some(&[key]),

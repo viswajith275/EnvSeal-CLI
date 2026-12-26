@@ -42,7 +42,7 @@ impl TokenManager {
         sub: &str,
         ttl_seconds: Option<u64>,
         description: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<Zeroizing<String>> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let expiry_time = match ttl_seconds {
             Some(t) => Some(
@@ -60,17 +60,20 @@ impl TokenManager {
             description: description.map(|s| s.to_string()),
         };
 
-        let json_bytes = serde_json::to_vec(&payload)?;
-        let compressed_payload = zstd::encode_all(json_bytes.as_slice(), 3)?;
-        let payload_b64 = URL_SAFE_NO_PAD.encode(&compressed_payload);
+        let json_bytes = Zeroizing::new(serde_json::to_vec(&payload)?);
+        let compressed_payload = Zeroizing::new(zstd::encode_all(json_bytes.as_slice(), 3)?);
+        let payload_b64 = Zeroizing::new(URL_SAFE_NO_PAD.encode(&*compressed_payload));
         let pk_b64 = URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes());
 
         // self-contained 3-part token (verifing key, payload, signature)
-        let signed_data = format!("{pk_b64}.{payload_b64}");
+        let signed_data = Zeroizing::new(format!("{pk_b64}.{}", payload_b64.as_str()));
         let signature = signing_key.sign(signed_data.as_bytes());
         let signature_b64 = URL_SAFE_NO_PAD.encode(signature.to_bytes());
 
-        Ok(format!("envseal_{signed_data}.{signature_b64}"))
+        Ok(Zeroizing::new(format!(
+            "envseal_{}.{signature_b64}",
+            signed_data.as_str()
+        )))
     }
 
     pub fn verify_and_extract(token_str: &str, public_key: &[u8]) -> Result<TokenPayload> {
@@ -114,11 +117,11 @@ impl TokenManager {
             .verify(signed_data.as_bytes(), &signature)
             .map_err(|_| anyhow!("ACCESS DENIED: Token signature verification failed!!"))?;
 
-        let compressed_payload = decode(payload_b64)?;
+        let compressed_payload = Zeroizing::new(decode(payload_b64)?);
 
         let mut decoder = zstd::stream::read::Decoder::new(compressed_payload.as_slice())
             .map_err(|_| anyhow!("Failed to decompress token payload!"))?;
-        let mut json_bytes = Vec::new();
+        let mut json_bytes = Zeroizing::new(Vec::new());
         decoder
             .by_ref()
             .take(MAX_TOKEN_PAYLOAD_SIZE + 1)
