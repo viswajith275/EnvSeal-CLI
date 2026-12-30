@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::{TempDir, TempPath};
 use zeroize::Zeroizing;
 
 pub const MAX_IDENTITY_FILE_SIZE: u64 = 1024 * 1024; // 1 MB
@@ -114,19 +114,25 @@ pub fn open_secret_output(
         .with_context(|| format!("Failed to open {kind} '{}'", path.display()))?;
 
     if let Some(protected_path) = protected_path {
+        #[cfg(unix)]
         if let Ok(protected) = std::fs::metadata(protected_path) {
+            use std::os::unix::fs::MetadataExt;
             let opened = file
                 .metadata()
                 .with_context(|| format!("Failed to inspect output file '{}'", path.display()))?;
-            #[cfg(unix)]
-            let aliases = {
-                use std::os::unix::fs::MetadataExt;
-                opened.dev() == protected.dev() && opened.ino() == protected.ino()
-            };
-            #[cfg(not(unix))]
-            let aliases =
-                std::fs::canonicalize(path).ok() == std::fs::canonicalize(protected_path).ok();
-            if aliases {
+            if opened.dev() == protected.dev() && opened.ino() == protected.ino() {
+                bail!(
+                    "Refusing to overwrite vault file '{}' with {kind}",
+                    protected_path.display()
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        if let (Ok(opened), Ok(protected)) = (
+            std::fs::canonicalize(path),
+            std::fs::canonicalize(protected_path),
+        ) {
+            if opened == protected {
                 bail!(
                     "Refusing to overwrite vault file '{}' with {kind}",
                     protected_path.display()
@@ -226,11 +232,11 @@ fn shred_path(path: &Path) {
     }
 }
 
-pub struct ShredOnDrop(pub NamedTempFile);
+pub struct ShredOnDrop(pub TempPath);
 
 impl Drop for ShredOnDrop {
     fn drop(&mut self) {
-        shred_file(self.0.path());
+        shred_file(self.0.as_ref());
     }
 }
 

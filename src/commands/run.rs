@@ -70,6 +70,8 @@ pub fn cmd_run(
                 file_name,
                 file_mode,
             } => {
+                #[cfg(not(unix))]
+                let _ = file_mode;
                 let suffix = file_name
                     .as_deref()
                     .and_then(|name| std::path::Path::new(name).extension())
@@ -82,25 +84,26 @@ pub fn cmd_run(
                     builder.suffix(&suffix);
                 }
 
-                let temp = builder
+                let mut temp = builder
                     .tempfile()
                     .context("Failed to allocate secure temporary file for secret")?;
-                let mut temp = ShredOnDrop(temp);
 
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let mode = file_mode.unwrap_or(0o600);
-                    std::fs::set_permissions(temp.0.path(), std::fs::Permissions::from_mode(mode))
+                    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(mode))
                         .context("Failed to set permissions on temporary secret file")?;
                 }
 
-                temp.0
-                    .write_all(&bytes)
+                temp.write_all(&bytes)
                     .context("Failed to write decrypted file content to temporary secret file")?;
-                temp.0.flush()?;
+                temp.flush()?;
+                // Close the write handle before exec: Linux rejects executing an open
+                // writable file with ETXTBSY.
+                let temp = ShredOnDrop(temp.into_temp_path());
 
-                child.env(env_name, temp.0.path());
+                child.env(env_name, AsRef::<std::path::Path>::as_ref(&temp.0));
                 active_temp_files.push(temp);
             }
         }

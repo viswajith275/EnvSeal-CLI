@@ -398,6 +398,12 @@ fn wait_shared(child: &mut Child) -> io::Result<ExitStatus> {
 }
 
 #[cfg(unix)]
+fn group_is_stably_empty(pgid: libc::pid_t) -> io::Result<bool> {
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    Ok(!group_has_live_members(pgid)?)
+}
+
+#[cfg(unix)]
 fn wait_private_group(child: &mut Child, wait_for_members: bool) -> io::Result<ExitStatus> {
     let pid = child.id() as libc::pid_t;
     // Tracks the spawned process group only; descendants that call setsid or
@@ -410,13 +416,18 @@ fn wait_private_group(child: &mut Child, wait_for_members: bool) -> io::Result<E
             if !primary_exited {
                 primary_exited = child_has_exited(pid)?;
             }
-            let done = primary_exited && (!wait_for_members || !group_has_live_members(pid)?);
-            if done {
-                // The unreaped zombie still pins the PGID, preventing group-ID reuse.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
+            if primary_exited {
+                let no_members = !wait_for_members || !group_has_live_members(pid)?;
+                // A process can spawn a child and exit while /proc or the macOS
+                // group snapshot is being scanned. Confirm an empty group before
+                // killing leftovers and releasing the secret temp files.
+                if no_members && (!wait_for_members || group_is_stably_empty(pid)?) {
+                    // The unreaped zombie still pins the PGID, preventing group-ID reuse.
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                    return reap_child(child);
                 }
-                return reap_child(child);
             }
             handle_group_signal(pid, &mut signaled_at);
             std::thread::sleep(poll_delay(polls));

@@ -1473,7 +1473,7 @@ export EXPORTED_VAR='exported value'
         fs::write(&victim, b"preserve").unwrap();
         let temp_file = tempfile::NamedTempFile::new_in(temp.path()).unwrap();
         let path = temp_file.path().to_path_buf();
-        let shred = ShredOnDrop(temp_file);
+        let shred = ShredOnDrop(temp_file.into_temp_path());
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&victim, &path).unwrap();
         drop(shred);

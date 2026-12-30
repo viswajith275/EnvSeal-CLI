@@ -57,11 +57,6 @@ impl FileTestHarness {
 
     fn cmd(&self) -> Command {
         let mut cmd = Command::cargo_bin("envseal").expect("Failed to locate envseal binary");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
         cmd.current_dir(&self.local_dir);
         cmd.env_remove("ENVSEAL_TEST_PATH");
         cmd.env_remove("ENVSEAL_TOKEN");

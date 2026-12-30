@@ -20,11 +20,16 @@
 
 > **Git for secrets.** An offline, Git-native secrets manager for environment variables and the files that go with them — TLS certificates, service-account JSON, keystores, kubeconfigs. Built on SSH and Age. Your vault is a file in your repo — encrypted for the people who need it, switched by branch, and mergeable like code.
 
-EnvSeal isn't a cloud secrets manager. It isn't just an encrypted `.env` file. It's a file in your repository that holds every secret your app needs to start — environment variables and the certificates, service-account JSON, and kubeconfigs that never fit in `.env`. It travels with `git pull`, follows your branch, resolves with `git merge`, and is reviewed in pull requests like everything else you commit.
-
 No cloud. No accounts. No shared master password. Just Git, public keys, and a CLI that stays out of your way.
 
+<details>
+<summary><strong>Why EnvSeal exists</strong></summary>
+
+EnvSeal isn't a cloud secrets manager. It isn't just an encrypted `.env` file. It's a file in your repository that holds every secret your app needs to start — environment variables and the certificates, service-account JSON, and kubeconfigs that never fit in `.env`. It travels with `git pull`, follows your branch, resolves with `git merge`, and is reviewed in pull requests like everything else you commit.
+
 Secrets aren't always strings. TLS certificates, service-account JSON, `.p12` keystores, SSH keys, and kubeconfigs can live in the same vault. At runtime, EnvSeal decrypts each one to a private temporary file and hands your process the path — not a shared drive, not a wiki attachment, not a "temporary" commit from three years ago.
+
+</details>
 
 ---
 
@@ -107,7 +112,8 @@ Both work. Path A is one command with zero manual key exchange. Path B is still 
 
 ---
 
-## Real examples
+<details>
+<summary><strong>Real-world examples</strong></summary>
 
 **Switching branches:**
 ```bash
@@ -184,9 +190,12 @@ $ envseal run -- kubectl get pods
 ```
 No USB stick. No "download this from the wiki." No plaintext kubeconfig sitting in a synced folder with production cluster access.
 
+</details>
+
 ---
 
-## Why not SOPS? Why not dotenvx? Why not Doppler?
+<details>
+<summary><strong>Why not SOPS, dotenvx, or Doppler?</strong></summary>
 
 **SOPS** encrypts files. It's a great tool for a different job: encrypting config at rest. What it doesn't give you is a branch-aware, Git-native workflow or a merge driver. It can inject secrets with `sops exec-env` / `exec-file`, but you wire that workflow yourself. Every new teammate means a manual age key exchange and a `sops updatekeys` run.
 
@@ -196,9 +205,12 @@ No USB stick. No "download this from the wiki." No plaintext kubeconfig sitting 
 
 EnvSeal is for the team in between: small, already on Git, tired of being the unofficial IT department, and still passing certificates around because they don't fit in a `.env`.
 
+</details>
+
 ---
 
-## The problem, if you've ever worked on a team project
+<details>
+<summary><strong>The problem</strong></summary>
 
 If you've built anything with more than one contributor, one of these has happened to you:
 
@@ -219,9 +231,12 @@ If you've built anything with more than one contributor, one of these has happen
 
 None of these are exotic. They're what happens when secrets live outside version control and the code that needs them doesn't. The fix isn't a better `.env` file. It's putting the vault somewhere Git already knows how to move.
 
+</details>
+
 ---
 
-## How EnvSeal fixes this
+<details>
+<summary><strong>How EnvSeal fixes it</strong></summary>
 
 EnvSeal keeps secrets *inside* your repository, but encrypted — so Git can do what Git is good at (syncing state across a team) without ever exposing plaintext.
 
@@ -238,9 +253,12 @@ In short: EnvSeal is what happens when you get tired of being the unofficial IT 
 
 **Bonus:** Because the vault is just a file in the repo, your secrets inherit all the normal Git workflows you already use — pull requests, code review, `git blame`, and history. You can see *when* a secret was added or changed without ever seeing the value itself.
 
+</details>
+
 ---
 
-## Core features
+<details>
+<summary><strong>Core features</strong></summary>
 
 ### Git-native branch binding
 
@@ -347,9 +365,12 @@ File secrets appear read-only in that buffer, so a casual text edit can't corrup
 - **Cross-platform** — same commands on Linux, macOS, and Windows; Unix file modes like `0600`/`0700` apply on Unix only.
 - **Merge-driver aware** — concurrent edits to different secrets usually resolve automatically; conflicting edits on the *same* key stop with a named conflict you resolve with `ours` or `theirs` instead of a binary mess.
 
+</details>
+
 ---
 
-## Global vaults: for personal scripts and one-off secrets
+<details>
+<summary><strong>Global vaults</strong></summary>
 
 Not every secret belongs to a project. If you've got a handful of personal utility tokens — an AWS key for a deploy script, a personal API token for a CLI tool you wrote for yourself — you don't want a separate `.envseal` file scattered in every folder that happens to need them.
 
@@ -379,9 +400,12 @@ Once a directory is linked to a group with `envseal link`, plain `envseal` comma
 
 Local, project-scoped vaults (`envseal init --local`) are still the right call for anything a team shares — that's what travels with the repo in Git. The global vault is for secrets that belong to *you*, not to a codebase.
 
+</details>
+
 ---
 
-## When NOT to use EnvSeal
+<details>
+<summary><strong>When not to use EnvSeal</strong></summary>
 
 EnvSeal is not the right tool for every team. Skip it if:
 
@@ -393,9 +417,12 @@ EnvSeal is not the right tool for every team. Skip it if:
 
 If none of those apply, keep reading.
 
+</details>
+
 ---
 
-## The deal
+<details>
+<summary><strong>The deal: important limitations</strong></summary>
 
 Most encryption tools hide their limits in the fine print. We put them on the README. Read them. If any of them is a dealbreaker, EnvSeal is not for you — and that's fine.
 
@@ -426,9 +453,12 @@ Most encryption tools hide their limits in the fine print. We put them on the RE
 - After any security incident, rotate *both* the vault *and* the real secrets the vault was protecting.
 - Never commit raw token files or private keys. The pre-commit shield only guards `.env` files, so this one is on your habits.
 
+</details>
+
 ---
 
-## How it compares
+<details>
+<summary><strong>How EnvSeal compares</strong></summary>
 
 Pricing and capabilities verified as of November 2026.
 
@@ -453,6 +483,8 @@ Every tool below solves the same underlying problems — accidental commits, env
 **A note on dotenvx and SOPS in this table:** dotenvx does more than a row can capture — it has real encryption, rotation, and git-diff audit. The architectural difference is that dotenvx uses a single shared private key per environment, while EnvSeal seals to individual recipients. SOPS is a mature, widely-used tool with strong KMS integrations and solid file encryption; the gap is that recipient management, merge behavior, and runtime injection are left for you to wire up, which is a deliberate design choice for GitOps pipelines, not a shortcoming.
 
 For a typical student or small-team codebase, the trade-off is easy: you're giving up a GUI you probably wouldn't use anyway, in exchange for something free, offline, and native to the Git workflow you're already using.
+
+</details>
 
 ---
 
@@ -548,7 +580,8 @@ envseal run -- node server.js
 
 ---
 
-## Handling merge conflicts
+<details>
+<summary><strong>Handling merge conflicts</strong></summary>
 
 EnvSeal registers as a native Git merge driver, so most merges resolve silently in the background. If two branches change the *same* variable to *different* values, the merge stops with a named conflict; resolve it by re-running with a strategy:
 
@@ -575,9 +608,12 @@ envseal run -- printenv | grep -E 'DATABASE|STRIPE|API'
 
 (The `printenv` version only works inside `envseal run`, so the values never leak into your interactive shell.)
 
+</details>
+
 ---
 
-## Optional shell integration
+<details>
+<summary><strong>Optional shell integration</strong></summary>
 
 `envseal run -- <CMD>` is the recommended usage since secrets only exist for the life of that process. If you'd rather load variables into your interactive shell session, add one of these:
 
@@ -656,9 +692,12 @@ function envseal {
 
 **Warning about `envseal load`:** once variables are in your interactive shell, they stay there until you `unset` them or close the terminal. Prefer `envseal run -- ...` for almost every real workflow.
 
+</details>
+
 ---
 
-## Troubleshooting
+<details>
+<summary><strong>Troubleshooting</strong></summary>
 
 - **`Access Denied: Identity not authorized for this environment`** — your key isn't registered in this vault yet. Ask a teammate with access to run `envseal recipient add` for you.
 
@@ -687,11 +726,16 @@ function envseal {
 - **`envseal load` or `envseal export` skipped a file key** — file secrets are only injected by `run`, or extracted with `get -o PATH`. Plaintext `.env` output is text-only.
 - **`envseal get FILE_KEY` printed a size summary instead of the file** — that's the terminal safety check. Add `-o PATH` to write it to disk, or pipe stdout to receive the raw bytes.
 
+</details>
+
 ---
 
-## Upcoming features
+<details>
+<summary><strong>Upcoming features</strong></summary>
 
 - **Local Proxy Injection** — Injects credentials directly into outbound network traffic via a local proxy, preventing third-party packages or memory-dump exploits from exposing raw secrets in process memory.
+
+</details>
 
 ---
 
@@ -706,7 +750,8 @@ rather than a public issue.
 
 ---
 
-## Contributing
+<details>
+<summary><strong>Contributing</strong></summary>
 
 ```bash
 git clone https://github.com/viswajith275/EnvSeal-CLI.git
@@ -719,9 +764,12 @@ cargo clippy --all-targets -- -D warnings
 
 Pull requests are welcome. Please open an issue first for any larger design changes so we can discuss direction before you invest a lot of time. Keep the zero-trust, offline-first philosophy intact — no cloud services, no telemetry, no "phone home" features.
 
+</details>
+
 ---
 
-## Uninstall
+<details>
+<summary><strong>Uninstall</strong></summary>
 
 **Linux & macOS**
 
@@ -743,9 +791,12 @@ winget uninstall --id viswajith275.envseal -e
 
 After uninstalling you may also want to remove any leftover `.envseal` files from your projects and delete any cached `envseal` entries from your OS keyring.
 
+</details>
+
 ---
 
-## FAQ
+<details>
+<summary><strong>FAQ</strong></summary>
 
 **Q: Can I use EnvSeal with Docker / Docker Compose?**
 
@@ -786,6 +837,8 @@ envseal run -- node server.js
 **Q: What's the difference between `--override` and `--with-global`?**
 
 A: `--override KEY1,KEY2` pulls **only** the named keys from the global vault. `--with-global` overlays **all** keys from the global vault, with global values winning on collision. They are mutually exclusive.
+
+</details>
 
 ---
 
