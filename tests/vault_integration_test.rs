@@ -1030,7 +1030,6 @@ export EXPORTED_VAR='exported value'
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("V6_BASE_KEY = \""));
         assert!(!raw.contains("[entries.project.base.V6_BASE_KEY]"));
-
         let vault = Vault::load_from_file(&path).unwrap();
         vault.verify_integrity().unwrap();
         let keys = vault.unlock(true).unwrap();
