@@ -147,7 +147,7 @@ $ envseal run -- npm start
 listening on :3000
 ^C
 ```
-Text secrets were injected into the child process's environment; file secrets were temp paths that EnvSeal overwrote and deleted on exit.
+Text secrets were injected into the child process's environment; file secrets were temp paths that EnvSeal overwrote and deleted on exit. On Linux and macOS, when stdout/stderr/stdin are not attached to a terminal, `envseal run` waits for background processes in the command's process group and removes file secrets only after they all exit; interrupts and termination signals are forwarded to that group. Processes that detach into a new session (`setsid`/daemonize) or move to another process group are outside this supervision; on other platforms only the main process is tracked (other Unix platforms kill remaining group members when it exits). Killing EnvSeal with `SIGKILL` or crashing it prevents cleanup, so temp files can remain until removed manually. In an interactive terminal, your shell keeps job control and `envseal run` returns when the main command exits; direct `SIGINT`/`SIGQUIT` sent only to EnvSeal are ignored because the terminal delivers them to the foreground group, and background descendants may outlive the run after file secrets are removed. Set `ENVSEAL_SESSION_LOG=1` to print session lifecycle events to stderr (`session started` with PID/PGID, `session ended`, `temp secrets removed`) without printing secret values or temp paths.
 
 **Mixing global and local vaults:**
 ```bash
@@ -320,7 +320,7 @@ envseal run --with-global --global-group shared-aws --global-tag prod -- ./deplo
 
 ### Interactive editor
 
-Bulk-edit secrets using your familiar `$EDITOR` instead of repeated `set`/`rm` commands. EnvSeal decrypts the selected secrets into a temporary file, opens it in your preferred editor (`$EDITOR` / `$VISUAL`, falling back to `nano` on Unix or `notepad` on Windows), and writes only the net changes back into the vault. The temp file is overwritten with zeros and deleted on exit.
+Bulk-edit secrets using your familiar `$EDITOR` instead of repeated `set`/`rm` commands. EnvSeal decrypts the selected secrets into a temporary file, opens it in your preferred editor (`$EDITOR` / `$VISUAL`, falling back to `nano` on Unix or `notepad` on Windows), and writes only the net changes back into the vault. The temp file is overwritten with zeros and deleted on exit. When not attached to a terminal, EnvSeal kills leftover editor helper processes in the editor's process group without waiting for them; in an interactive terminal the editor shares the shell's foreground job control group.
 
 ```bash
 # Edit base secrets for the current/linked group

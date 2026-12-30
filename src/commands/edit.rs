@@ -1,9 +1,9 @@
 use crate::utils::format_env_value;
 use crate::utils::parse_env_lines;
 use crate::utils::{
-    crypto, install_interrupt_handler, read_string_limited, strip_envseal_env, unlock,
-    vault::Entry, vault::Vault, vault::BASE_TAG, vault::LOCAL_GROUP_NAME, vault::MAX_VAULT_SIZE,
-    wait_for_child, ShredOnDropDir,
+    crypto, install_interrupt_handler, read_string_limited, stdio_is_terminal, strip_envseal_env,
+    unlock, vault::Entry, vault::Vault, vault::BASE_TAG, vault::LOCAL_GROUP_NAME,
+    vault::MAX_VAULT_SIZE, wait_for_child, ShredOnDropDir, WaitMode,
 };
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashSet};
@@ -20,7 +20,7 @@ pub fn cmd_edit(
     pref: Option<&str>,
     allow_env: bool,
 ) -> Result<()> {
-    // the exclusive vault lock is held during the editor session
+    // Keep the vault lock while the editor is open.
     let (mut vault, _lock) = Vault::load_for_update(global, pref)?;
     let master_keys = unlock::sudo_unlock(&vault, Some("edit"), allow_env)?;
     let group_name = vault.resolve_group_name(group)?;
@@ -51,7 +51,6 @@ pub fn cmd_edit(
         (text_k, file_k.into_iter().collect())
     };
 
-    // Initial buffer
     let mut initial_content = Zeroizing::new(String::new());
     initial_content.push_str(&format!(
         "# ==============================================================================\n\
@@ -151,8 +150,9 @@ pub fn cmd_edit(
     let mut editor = Command::new(&parts[0]);
     strip_envseal_env(&mut editor);
     editor.args(&parts[1..]).arg(&temp_path);
+    let interactive = stdio_is_terminal();
     #[cfg(unix)]
-    {
+    if !interactive {
         use std::os::unix::process::CommandExt;
         editor.process_group(0);
     }
@@ -160,7 +160,12 @@ pub fn cmd_edit(
     let mut child = editor.spawn().with_context(|| {
         format!("Failed to run editor '{editor_name}'. Set EDITOR or install it.")
     })?;
-    let status = wait_for_child(&mut child).with_context(|| {
+    let mode = if interactive {
+        WaitMode::Shared
+    } else {
+        WaitMode::EphemeralGroup
+    };
+    let status = wait_for_child(&mut child, mode).with_context(|| {
         format!("Failed to run editor '{editor_name}'. Set EDITOR or install it.")
     })?;
 

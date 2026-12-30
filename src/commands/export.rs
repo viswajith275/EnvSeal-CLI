@@ -23,7 +23,7 @@ pub fn cmd_export(
     let vault = Vault::load(global, pref)?;
     let auto_tag = resolve::auto_tag(&vault, group, tag);
 
-    // outputs as stdout if path == "_"
+    // Write to stdout when the output path is "-".
     let is_stdout = output_path == Path::new("-");
 
     if !is_stdout {

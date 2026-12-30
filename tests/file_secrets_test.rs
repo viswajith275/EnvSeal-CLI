@@ -65,6 +65,7 @@ impl FileTestHarness {
         cmd.current_dir(&self.local_dir);
         cmd.env_remove("ENVSEAL_TEST_PATH");
         cmd.env_remove("ENVSEAL_TOKEN");
+        cmd.env_remove("ENVSEAL_SESSION_LOG");
         cmd.env_remove("VISUAL");
         cmd.env_remove("EDITOR");
         cmd.env("ENVSEAL_IDENTITY", &self.identity_sec);
@@ -98,7 +99,7 @@ fn test_file_secret_set_and_get_out_roundtrip() {
         .assert()
         .success();
 
-    // Verify list output shows file secret mapping
+    // Verify list shows the file secret mapping.
     harness
         .cmd()
         .arg("list")
@@ -106,7 +107,7 @@ fn test_file_secret_set_and_get_out_roundtrip() {
         .success()
         .stdout(predicate::str::contains("TLS_CERT"));
 
-    // Extract file secret to destination path
+    // Extract the file secret to a destination path.
     let extracted_path = harness.local_dir.join("extracted.crt");
     harness
         .cmd()
@@ -145,7 +146,7 @@ fn test_file_secret_default_env_var_when_omitted() {
     let secret_path = harness.local_dir.join("db.json");
     fs::write(&secret_path, secret_data).unwrap();
 
-    // Do not pass --env-var; should default to key name (DB_CONFIG)
+    // Omit --env-var; the env var should default to DB_CONFIG.
     harness
         .cmd()
         .args(["set", "DB_CONFIG", "--file", secret_path.to_str().unwrap()])
@@ -179,7 +180,7 @@ fn test_file_secret_piped_stdout() {
         .assert()
         .success();
 
-    // Piped stdout (non-terminal) receives exact bytes
+    // Piped stdout receives exact bytes.
     let output = harness.cmd().args(["get", "BLOB"]).assert().success();
 
     assert_eq!(output.get_output().stdout, binary_data);
@@ -189,7 +190,7 @@ fn test_file_secret_piped_stdout() {
 fn test_file_secret_run_injection_and_cleanup() {
     let harness = FileTestHarness::new();
 
-    // Set normal text secret
+    // Set a normal text secret.
     harness
         .cmd()
         .args(["set", "SERVICE_PORT"])
@@ -197,7 +198,7 @@ fn test_file_secret_run_injection_and_cleanup() {
         .assert()
         .success();
 
-    // Set file secret
+    // Set a file secret.
     let token_data = b"ultra-secret-service-token-contents";
     let token_file = harness.local_dir.join("token.txt");
     fs::write(&token_file, token_data).unwrap();
@@ -215,7 +216,7 @@ fn test_file_secret_run_injection_and_cleanup() {
         .assert()
         .success();
 
-    // Script to verify both text and file secrets injected at runtime
+    // Script verifying both text and file secrets at runtime.
     let script = r#"
         echo "PORT=$SERVICE_PORT"
         echo "TOKEN_PATH=$SVC_AUTH_FILE"
@@ -236,7 +237,7 @@ fn test_file_secret_run_injection_and_cleanup() {
             "ultra-secret-service-token-contents",
         ));
 
-    // Extract the temp file path printed by the script and verify it was deleted after run
+    // Verify the temp file path printed by the script was deleted after run.
     let stdout_str = String::from_utf8_lossy(&output.get_output().stdout);
     for line in stdout_str.lines() {
         if let Some(path_str) = line.strip_prefix("TOKEN_PATH=") {
@@ -321,7 +322,7 @@ fn test_file_secret_load_skips_file_secret() {
         .assert()
         .success();
 
-    // Default load (all keys): exports text variables, does not export file secret
+    // Default load exports text variables but skips file secrets.
     let load_all = harness
         .cmd()
         .arg("load")
@@ -334,7 +335,7 @@ fn test_file_secret_load_skips_file_secret() {
     assert!(load_all_stdout.contains("APP_ENV"));
     assert!(!load_all_stdout.contains("SSH_KEY"));
 
-    // Explicit load with file secret name: prints warning on stderr
+    // Loading by file secret name warns on stderr.
     harness
         .cmd()
         .args(["load", "SSH_KEY"])
@@ -352,7 +353,7 @@ fn test_file_secret_validation_rules() {
     let dummy_path = harness.local_dir.join("dummy.txt");
     fs::write(&dummy_path, b"dummy").unwrap();
 
-    // 1. Invalid key name (contains slash or special chars not allowed in file identifier)
+    // 1. Reject key names with invalid file-identifier characters.
     harness
         .cmd()
         .args([
@@ -369,7 +370,7 @@ fn test_file_secret_validation_rules() {
             "Invalid file identifier: 'bad/key'",
         ));
 
-    // 1b. Valid file identifier with dots and hyphens succeeds with valid --env-var
+    // 1b. Accept dots and hyphens with a valid --env-var.
     harness
         .cmd()
         .args([
@@ -383,7 +384,7 @@ fn test_file_secret_validation_rules() {
         .assert()
         .success();
 
-    // 2. Invalid env_var name
+    // 2. Reject invalid environment variable names.
     harness
         .cmd()
         .args([
@@ -400,12 +401,12 @@ fn test_file_secret_validation_rules() {
             "Invalid environment variable name",
         ));
 
-    // 3. Oversized file exceeds 10 MB limit
+    // 3. Reject oversized files.
     let large_file_path = harness.local_dir.join("large.dat");
     let mut f = File::create(&large_file_path).unwrap();
     let chunk = vec![0u8; 1024 * 1024]; // 1 MB
     for _ in 0..11 {
-        f.write_all(&chunk).unwrap(); // 11 MB > 10 MB limit
+        f.write_all(&chunk).unwrap(); // Write 11 MB total to exceed the 10 MB limit.
     }
     drop(f);
 
@@ -431,7 +432,7 @@ fn test_file_secret_type_collision_guards() {
     let dummy_path = harness.local_dir.join("item.txt");
     fs::write(&dummy_path, b"sample text").unwrap();
 
-    // 1. Set text secret
+    // 1. Set a text secret.
     harness
         .cmd()
         .args(["set", "CONFIG_ITEM"])
@@ -439,7 +440,7 @@ fn test_file_secret_type_collision_guards() {
         .assert()
         .success();
 
-    // 2. Setting file secret with same key name must be rejected
+    // 2. Reject a file secret with the same key name.
     harness
         .cmd()
         .args(["set", "CONFIG_ITEM", "--file", dummy_path.to_str().unwrap()])
@@ -447,7 +448,7 @@ fn test_file_secret_type_collision_guards() {
         .failure()
         .stderr(predicate::str::contains("currently a text secret"));
 
-    // 3. Remove text secret and set as file secret
+    // 3. Remove the text secret and set a file secret.
     harness
         .cmd()
         .args(["remove", "CONFIG_ITEM", "--force"])
@@ -460,7 +461,7 @@ fn test_file_secret_type_collision_guards() {
         .assert()
         .success();
 
-    // 4. Setting text secret with same key name must now be rejected
+    // 4. Reject a text secret with the same key name.
     harness
         .cmd()
         .args(["set", "CONFIG_ITEM"])
@@ -498,7 +499,7 @@ fn test_file_secret_token_granular_access() {
         .assert()
         .success();
 
-    // Create a token granting access only to CERT using CLI
+    // Create a token scoped only to CERT.
     let token_file = harness.local_dir.join("cert.token");
     harness
         .cmd()
@@ -506,7 +507,7 @@ fn test_file_secret_token_granular_access() {
         .assert()
         .success();
 
-    // Extract file using token
+    // Extract the file secret with the token.
     let token_extracted = harness.local_dir.join("token_extracted.bin");
     harness
         .cmd()
@@ -523,7 +524,7 @@ fn test_file_secret_token_granular_access() {
 
     assert_eq!(fs::read(&token_extracted).unwrap(), cert_data);
 
-    // Token lacking permission for SECRET_KEY should fail
+    // Reject access to SECRET_KEY without token permission.
     harness
         .cmd()
         .args(["get", "SECRET_KEY", "--token", token_file.to_str().unwrap()])
@@ -535,7 +536,7 @@ fn test_file_secret_token_granular_access() {
 fn test_file_secret_zstd_compression_roundtrip() {
     let harness = FileTestHarness::new();
 
-    // Highly compressible payload: 50 KB of repeating data
+    // Use 50 KB of repeating data for a compressible payload.
     let compressible = "REPEAT_CHUNK_0123456789_".repeat(2000).into_bytes();
     let comp_path = harness.local_dir.join("compressible.txt");
     fs::write(&comp_path, &compressible).unwrap();
@@ -565,7 +566,7 @@ fn test_file_secret_zstd_compression_roundtrip() {
 
     assert_eq!(fs::read(&extracted_comp).unwrap(), compressible);
 
-    // Incompressible payload: pseudo-random bytes
+    // Use pseudo-random bytes for an incompressible payload.
     let mut incompressible = vec![0u8; 4096];
     for (i, b) in incompressible.iter_mut().enumerate() {
         *b = ((i * 104729 + 17) % 256) as u8;
@@ -601,11 +602,10 @@ fn test_file_secret_zstd_compression_roundtrip() {
 
 #[test]
 fn test_tag_inheritance_decrypt_success() {
-    // Tests that secrets defined in BASE correctly decrypt and resolve
-    // when queried under a scoped tag (such as --tag staging).
+    // Verify base secrets resolve under a scoped tag such as --tag staging.
     let harness = FileTestHarness::new();
 
-    // 1. Set variable in BASE
+    // 1. Set a base variable.
     harness
         .cmd()
         .args(["set", "INHERITED_BASE_SECRET"])
@@ -613,7 +613,7 @@ fn test_tag_inheritance_decrypt_success() {
         .assert()
         .success();
 
-    // 2. Set tag-specific variable in STAGING
+    // 2. Set a staging-only variable.
     harness
         .cmd()
         .args(["set", "--tag", "staging", "STAGING_ONLY_SECRET"])
@@ -621,7 +621,7 @@ fn test_tag_inheritance_decrypt_success() {
         .assert()
         .success();
 
-    // 3. Querying the inherited base secret under --tag staging succeeds
+    // 3. Read the inherited base secret through the staging tag.
     harness
         .cmd()
         .args(["get", "--tag", "staging", "INHERITED_BASE_SECRET"])
@@ -653,7 +653,7 @@ fn test_file_secret_edit_collision_prevention() {
         .assert()
         .success();
 
-    // 1. Editor script tries to add a text secret named 'CERT_KEY' (collision with file secret id)
+    // 1. Reject a text key that collides with a file secret id.
     let editor1 = harness.local_dir.join("editor1.sh");
     fs::write(
         &editor1,
@@ -676,7 +676,7 @@ fn test_file_secret_edit_collision_prevention() {
             "matches an existing file secret identifier",
         ));
 
-    // 2. Editor script tries to add a text secret named 'CERT_PATH' (collision with target env var)
+    // 2. Reject a text key that collides with the file env var.
     let editor2 = harness.local_dir.join("editor2.sh");
     fs::write(
         &editor2,
@@ -704,8 +704,7 @@ fn test_file_secret_edit_collision_prevention() {
 fn test_file_secret_merge_3way() {
     let harness = FileTestHarness::new();
 
-    // Workaround for `cmd_merge` bug (which hardcodes allow_env=false in sudo_unlock):
-    // Write identity into candidate identity files searched by envelope::discover_default_identities
+    // Place the identity in the default locations so cmd_merge can find it.
     let ssh_dir = harness.config_dir.join(".ssh");
     fs::create_dir_all(&ssh_dir).unwrap();
     fs::write(
@@ -728,7 +727,7 @@ fn test_file_secret_merge_3way() {
     let ours_path = harness.local_dir.join("ours.envseal");
     let theirs_path = harness.local_dir.join("theirs.envseal");
 
-    // Common base vault
+    // Create the common base vault.
     harness
         .cmd()
         .args(["set", "BASE_TEXT"])
@@ -739,7 +738,7 @@ fn test_file_secret_merge_3way() {
     let base_bytes = fs::read(harness.local_dir.join(".envseal")).unwrap();
     fs::write(&base_path, &base_bytes).unwrap();
 
-    // Ours adds a text variable
+    // Ours adds a text variable.
     harness
         .cmd()
         .args(["set", "OURS_VAR"])
@@ -749,7 +748,7 @@ fn test_file_secret_merge_3way() {
     let ours_bytes = fs::read(harness.local_dir.join(".envseal")).unwrap();
     fs::write(&ours_path, &ours_bytes).unwrap();
 
-    // Reset harness vault back to base and add a file secret for theirs
+    // Reset to base and add a file secret on theirs.
     fs::write(harness.local_dir.join(".envseal"), &base_bytes).unwrap();
     let file_to_merge = harness.local_dir.join("theirs_cert.pem");
     fs::write(&file_to_merge, b"THEIRS_CERT_CONTENT").unwrap();
@@ -768,7 +767,7 @@ fn test_file_secret_merge_3way() {
     let theirs_bytes = fs::read(harness.local_dir.join(".envseal")).unwrap();
     fs::write(&theirs_path, &theirs_bytes).unwrap();
 
-    // Merge theirs into ours
+    // Merge theirs into ours.
     harness
         .cmd()
         .args([
@@ -786,7 +785,7 @@ fn test_file_secret_merge_3way() {
             "Successfully merged and resealed vault",
         ));
 
-    // Verify ours now has both OURS_VAR and THEIRS_FILE
+    // Verify ours contains both the text and file entries.
     fs::copy(&ours_path, harness.local_dir.join(".envseal")).unwrap();
 
     harness
@@ -815,7 +814,7 @@ fn test_file_secret_merge_3way() {
 fn test_file_secret_preserves_extension_and_executable_permissions() {
     let harness = FileTestHarness::new();
 
-    // 1. JSON credential file
+    // 1. Store a JSON credential file.
     let json_file = harness.local_dir.join("credentials.json");
     fs::write(&json_file, b"{\"client_id\": \"test-id\"}").unwrap();
     harness
@@ -831,7 +830,7 @@ fn test_file_secret_preserves_extension_and_executable_permissions() {
         .assert()
         .success();
 
-    // 2. Executable helper script
+    // 2. Store an executable helper script.
     let script_file = harness.local_dir.join("helper.sh");
     fs::write(&script_file, b"#!/bin/sh\necho helper-output\n").unwrap();
     #[cfg(unix)]
@@ -852,7 +851,7 @@ fn test_file_secret_preserves_extension_and_executable_permissions() {
         .assert()
         .success();
 
-    // 3. Run and verify injected paths preserve extensions
+    // 3. Verify injected paths preserve extensions.
     let runner_script = r#"
         echo "GCP_PATH=$GOOGLE_APPLICATION_CREDENTIALS"
         echo "HELPER_PATH=$AUTH_HELPER"
@@ -882,7 +881,7 @@ fn test_file_secret_preserves_extension_and_executable_permissions() {
         }
     }
 
-    // 4. Extract script via get -o and verify permissions
+    // 4. Verify get -o preserves executable permissions.
     let extracted_script = harness.local_dir.join("extracted_helper.sh");
     harness
         .cmd()
@@ -911,15 +910,16 @@ fn test_file_secret_preserves_extension_and_executable_permissions() {
 }
 
 #[cfg(unix)]
-fn spawn_envseal_raw(
+fn raw_envseal_cmd(
     harness: &FileTestHarness,
     args: &[&str],
     extra_env: &[(&str, &str)],
-) -> std::process::Child {
+) -> std::process::Command {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_envseal"));
     cmd.current_dir(&harness.local_dir)
         .env_remove("ENVSEAL_TEST_PATH")
         .env_remove("ENVSEAL_TOKEN")
+        .env_remove("ENVSEAL_SESSION_LOG")
         .env_remove("VISUAL")
         .env_remove("EDITOR")
         .env("ENVSEAL_IDENTITY", &harness.identity_sec)
@@ -928,17 +928,68 @@ fn spawn_envseal_raw(
         .env("USERPROFILE", &harness.config_dir)
         .env("APPDATA", &harness.config_dir)
         .envs(extra_env.iter().copied())
-        .args(args)
+        .args(args);
+    cmd
+}
+
+#[cfg(unix)]
+fn spawn_envseal_raw(
+    harness: &FileTestHarness,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> std::process::Child {
+    let mut cmd = raw_envseal_cmd(harness, args, extra_env);
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     cmd.spawn().expect("failed to spawn envseal")
 }
 
 #[cfg(unix)]
+fn write_test_script(path: &Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, contents).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn set_test_file_secret(harness: &FileTestHarness, key: &str, env_var: &str, contents: &[u8]) {
+    let secret_file = harness.local_dir.join(format!("{key}.secret"));
+    fs::write(&secret_file, contents).unwrap();
+    harness
+        .cmd()
+        .args([
+            "set",
+            key,
+            "--file",
+            secret_file.to_str().unwrap(),
+            "--env-var",
+            env_var,
+        ])
+        .assert()
+        .success();
+}
+
+#[cfg(unix)]
+fn wait_for_pid_gone(pid: libc::pid_t, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    false
+}
+
+#[cfg(unix)]
 fn wait_for_path(path: &Path, timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
-        if path.exists() {
+        if fs::metadata(path).is_ok_and(|meta| meta.len() > 0) {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -968,36 +1019,19 @@ fn wait_child_timeout(
 #[cfg(unix)]
 #[test]
 fn test_run_and_edit_remove_temp_files_after_signals() {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     let harness = FileTestHarness::new();
-    let secret_file = harness.local_dir.join("cert.pem");
-    fs::write(&secret_file, b"secret-certificate-bytes").unwrap();
-    harness
-        .cmd()
-        .args([
-            "set",
-            "CERT",
-            "--file",
-            secret_file.to_str().unwrap(),
-            "--env-var",
-            "CERT_PATH",
-        ])
-        .assert()
-        .success();
+    set_test_file_secret(&harness, "CERT", "CERT_PATH", b"secret-certificate-bytes");
 
     let run_script = harness.local_dir.join("hold_run.sh");
-    fs::write(
+    write_test_script(
         &run_script,
         "#!/bin/sh\nprintf '%s' \"$CERT_PATH\" > \"$1\"\nexec sleep 30\n",
-    )
-    .unwrap();
-    fs::set_permissions(&run_script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
-    for signal in [libc::SIGINT, libc::SIGTERM] {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
         let marker = harness.local_dir.join(format!("run_marker_{signal}.txt"));
-        let _ = fs::remove_file(&marker);
         let mut child = spawn_envseal_raw(
             &harness,
             &[
@@ -1029,43 +1063,43 @@ fn test_run_and_edit_remove_temp_files_after_signals() {
         );
     }
 
-    let marker = harness.local_dir.join("edit_marker.txt");
-    let _ = fs::remove_file(&marker);
-
+    let edit_marker = harness.local_dir.join("edit_marker.txt");
     let wrapper = harness.local_dir.join("edit_editor_wrapper.sh");
-    fs::write(
+    write_test_script(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\nexec sleep 30\n",
-            marker.display()
+            edit_marker.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut child = spawn_envseal_raw(
-        &harness,
-        &["edit"],
-        &[("EDITOR", wrapper.to_str().unwrap())],
     );
-    assert!(
-        wait_for_path(&marker, Duration::from_secs(5)),
-        "edit child did not start"
-    );
-    let temp_path = fs::read_to_string(&marker).unwrap();
-    assert!(
-        Path::new(&temp_path).exists(),
-        "edit temp file should exist while editor is running"
-    );
-    unsafe {
-        assert_eq!(libc::kill(child.id() as libc::pid_t, libc::SIGINT), 0);
+
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+        let _ = fs::remove_file(&edit_marker);
+        let mut child = spawn_envseal_raw(
+            &harness,
+            &["edit"],
+            &[("EDITOR", wrapper.to_str().unwrap())],
+        );
+        assert!(
+            wait_for_path(&edit_marker, Duration::from_secs(5)),
+            "edit child did not start for signal {signal}"
+        );
+        let temp_path = fs::read_to_string(&edit_marker).unwrap();
+        assert!(
+            Path::new(&temp_path).exists(),
+            "edit temp file should exist while editor is running"
+        );
+        unsafe {
+            assert_eq!(libc::kill(child.id() as libc::pid_t, signal), 0);
+        }
+        let status = wait_child_timeout(&mut child, Duration::from_secs(5))
+            .expect("envseal edit did not exit after signal");
+        assert!(!status.success());
+        assert!(
+            !Path::new(&temp_path).exists(),
+            "edit temp file leaked after signal {signal}: {temp_path}"
+        );
     }
-    let status = wait_child_timeout(&mut child, Duration::from_secs(5))
-        .expect("envseal edit did not exit after signal");
-    assert!(!status.success());
-    assert!(
-        !Path::new(&temp_path).exists(),
-        "edit temp file leaked after signal: {temp_path}"
-    );
 }
 
 #[test]
@@ -1143,8 +1177,7 @@ fn test_import_rejects_malformed_line_without_changes() {
 
 #[cfg(unix)]
 #[test]
-fn test_run_interrupt_kills_background_descendants() {
-    use std::os::unix::fs::PermissionsExt;
+fn test_run_signals_kill_background_descendants() {
     use std::time::Duration;
 
     let harness = FileTestHarness::new();
@@ -1156,13 +1189,74 @@ fn test_run_interrupt_kills_background_descendants() {
         .success();
 
     let script = harness.local_dir.join("background.sh");
-    fs::write(
+    write_test_script(
         &script,
         "#!/bin/sh\nsleep 30 &\nprintf '%s' \"$!\" > \"$1\"\nwait\n",
+    );
+
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+        let marker = harness.local_dir.join(format!("background_{signal}.pid"));
+        let mut child = spawn_envseal_raw(
+            &harness,
+            &[
+                "run",
+                "--",
+                script.to_str().unwrap(),
+                marker.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            wait_for_path(&marker, Duration::from_secs(5)),
+            "background child did not start for signal {signal}"
+        );
+        let grandchild_pid: libc::pid_t =
+            fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+
+        unsafe {
+            assert_eq!(libc::kill(child.id() as libc::pid_t, signal), 0);
+        }
+        let status = wait_child_timeout(&mut child, Duration::from_secs(6))
+            .expect("envseal run did not exit after signal");
+        assert!(!status.success(), "run succeeded after signal {signal}");
+        assert!(
+            wait_for_pid_gone(grandchild_pid, Duration::from_secs(2)),
+            "background descendant survived signal {signal}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_waits_for_background_descendants_before_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let harness = FileTestHarness::new();
+    let secret_file = harness.local_dir.join("cert.pem");
+    fs::write(&secret_file, b"secret-certificate-bytes").unwrap();
+    harness
+        .cmd()
+        .args([
+            "set",
+            "CERT",
+            "--file",
+            secret_file.to_str().unwrap(),
+            "--env-var",
+            "CERT_PATH",
+        ])
+        .assert()
+        .success();
+
+    let script = harness.local_dir.join("linger.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\nprintf '%s' \"$CERT_PATH\" > \"$1\"\nsleep 1 &\nprintf '%s' \"$!\" > \"$2\"\nexit 7\n",
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let marker = harness.local_dir.join("background.pid");
+    let path_marker = harness.local_dir.join("temp_path.txt");
+    let pid_marker = harness.local_dir.join("descendant_pid.txt");
 
     let mut child = spawn_envseal_raw(
         &harness,
@@ -1170,38 +1264,972 @@ fn test_run_interrupt_kills_background_descendants() {
             "run",
             "--",
             script.to_str().unwrap(),
-            marker.to_str().unwrap(),
+            path_marker.to_str().unwrap(),
+            pid_marker.to_str().unwrap(),
         ],
         &[],
     );
     assert!(
-        wait_for_path(&marker, Duration::from_secs(5)),
-        "background child did not start"
+        wait_for_path(&path_marker, Duration::from_secs(5))
+            && wait_for_path(&pid_marker, Duration::from_secs(5)),
+        "run script did not start"
     );
-    let grandchild_pid: libc::pid_t = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+    let temp_path = fs::read_to_string(&path_marker).unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "envseal exited before its background descendant"
+    );
+    assert!(
+        Path::new(&temp_path).exists(),
+        "secret temp file disappeared while its descendant was running"
+    );
 
+    let status = wait_child_timeout(&mut child, Duration::from_secs(5))
+        .expect("envseal did not exit after descendant finished");
+    assert_eq!(status.code(), Some(7));
+    assert!(
+        !Path::new(&temp_path).exists(),
+        "secret temp file survived session cleanup: {temp_path}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_signal_after_primary_exit_kills_descendants() {
+    use std::time::Duration;
+
+    let harness = FileTestHarness::new();
+    set_test_file_secret(&harness, "CERT", "CERT_PATH", b"secret-certificate-bytes");
+
+    let script = harness.local_dir.join("background_after_exit.sh");
+    write_test_script(
+        &script,
+        "#!/bin/sh\nprintf '%s' \"$CERT_PATH\" > \"$1\"\nsleep 30 &\nprintf '%s' \"$!\" > \"$2\"\nexit 0\n",
+    );
+
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+        let path_marker = harness.local_dir.join(format!("temp_path_{signal}.txt"));
+        let pid_marker = harness
+            .local_dir
+            .join(format!("descendant_pid_{signal}.txt"));
+        let mut child = spawn_envseal_raw(
+            &harness,
+            &[
+                "run",
+                "--",
+                script.to_str().unwrap(),
+                path_marker.to_str().unwrap(),
+                pid_marker.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            wait_for_path(&path_marker, Duration::from_secs(5))
+                && wait_for_path(&pid_marker, Duration::from_secs(5)),
+            "run script did not start for signal {signal}"
+        );
+        let temp_path = fs::read_to_string(&path_marker).unwrap();
+        let descendant_pid: libc::pid_t = fs::read_to_string(&pid_marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "envseal exited before descendants were handled for signal {signal}"
+        );
+        unsafe {
+            assert_eq!(libc::kill(child.id() as libc::pid_t, signal), 0);
+        }
+        wait_child_timeout(&mut child, Duration::from_secs(6))
+            .expect("envseal did not exit after signal");
+        assert!(
+            !Path::new(&temp_path).exists(),
+            "secret temp file survived signal {signal} cleanup: {temp_path}"
+        );
+        assert!(
+            wait_for_pid_gone(descendant_pid, Duration::from_secs(2)),
+            "background descendant survived signal {signal} cleanup"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_waits_for_nested_descendant_after_primary_exit() {
+    use std::time::Duration;
+
+    let harness = FileTestHarness::new();
+    set_test_file_secret(
+        &harness,
+        "NESTED_CERT",
+        "NESTED_CERT_PATH",
+        b"nested-secret",
+    );
+
+    let script = harness.local_dir.join("nested_linger.sh");
+    write_test_script(
+        &script,
+        "#!/bin/sh\nprintf '%s' \"$NESTED_CERT_PATH\" > \"$1\"\nsh -c 'sleep 1 & printf \"%s\" \"$!\" > \"$1\"' sh \"$2\" &\nwait\nexit 11\n",
+    );
+    let path_marker = harness.local_dir.join("nested_temp_path.txt");
+    let pid_marker = harness.local_dir.join("nested_descendant_pid.txt");
+
+    let mut child = spawn_envseal_raw(
+        &harness,
+        &[
+            "run",
+            "--",
+            script.to_str().unwrap(),
+            path_marker.to_str().unwrap(),
+            pid_marker.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        wait_for_path(&path_marker, Duration::from_secs(5))
+            && wait_for_path(&pid_marker, Duration::from_secs(5)),
+        "nested run script did not start"
+    );
+    let temp_path = fs::read_to_string(&path_marker).unwrap();
+    let descendant_pid: libc::pid_t = fs::read_to_string(&pid_marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "envseal exited before its nested descendant"
+    );
+    assert!(
+        Path::new(&temp_path).exists(),
+        "secret temp file disappeared while nested descendant was running"
+    );
+
+    let status = wait_child_timeout(&mut child, Duration::from_secs(5))
+        .expect("envseal did not exit after nested descendant finished");
+    assert_eq!(status.code(), Some(11));
+    assert!(
+        !Path::new(&temp_path).exists(),
+        "secret temp file survived nested session cleanup: {temp_path}"
+    );
+    assert!(
+        wait_for_pid_gone(descendant_pid, Duration::from_secs(2)),
+        "nested descendant survived session cleanup"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_waits_for_descendant_spawned_after_primary_exit() {
+    use std::time::Duration;
+
+    let harness = FileTestHarness::new();
+    set_test_file_secret(&harness, "LATE_CERT", "LATE_CERT_PATH", b"late-secret");
+
+    let script = harness.local_dir.join("late_descendant.sh");
+    write_test_script(
+        &script,
+        "#!/bin/sh\nprintf '%s' \"$LATE_CERT_PATH\" > \"$1\"\n(sleep 0.3; sleep 2 & printf '%s' \"$!\" > \"$2\") &\nexit 13\n",
+    );
+    let path_marker = harness.local_dir.join("late_temp_path.txt");
+    let pid_marker = harness.local_dir.join("late_descendant_pid.txt");
+
+    let mut child = spawn_envseal_raw(
+        &harness,
+        &[
+            "run",
+            "--",
+            script.to_str().unwrap(),
+            path_marker.to_str().unwrap(),
+            pid_marker.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        wait_for_path(&path_marker, Duration::from_secs(5))
+            && wait_for_path(&pid_marker, Duration::from_secs(5)),
+        "late descendant script did not start"
+    );
+    let temp_path = fs::read_to_string(&path_marker).unwrap();
+    let descendant_pid: libc::pid_t = fs::read_to_string(&pid_marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "envseal exited before a descendant spawned after the primary exited"
+    );
+    assert!(
+        Path::new(&temp_path).exists(),
+        "secret temp file disappeared while late descendant was running"
+    );
+
+    let status = wait_child_timeout(&mut child, Duration::from_secs(5))
+        .expect("envseal did not exit after late descendant finished");
+    assert_eq!(status.code(), Some(13));
+    assert!(
+        !Path::new(&temp_path).exists(),
+        "secret temp file survived late descendant cleanup: {temp_path}"
+    );
+    assert!(
+        wait_for_pid_gone(descendant_pid, Duration::from_secs(2)),
+        "late descendant survived session cleanup"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_waits_for_multiple_descendants_after_primary_exit() {
+    use std::time::Duration;
+
+    let harness = FileTestHarness::new();
+    set_test_file_secret(&harness, "MULTI_CERT", "MULTI_CERT_PATH", b"multi-secret");
+
+    let script = harness.local_dir.join("multi_descendants.sh");
+    write_test_script(
+        &script,
+        "#!/bin/sh\nprintf '%s' \"$MULTI_CERT_PATH\" > \"$1\"\nsleep 0.2 &\nprintf '%s' \"$!\" > \"$2\"\nsleep 1 &\nprintf '%s' \"$!\" > \"$3\"\nexit 5\n",
+    );
+    let path_marker = harness.local_dir.join("multi_temp_path.txt");
+    let fast_pid_marker = harness.local_dir.join("multi_fast_pid.txt");
+    let slow_pid_marker = harness.local_dir.join("multi_slow_pid.txt");
+
+    let mut child = spawn_envseal_raw(
+        &harness,
+        &[
+            "run",
+            "--",
+            script.to_str().unwrap(),
+            path_marker.to_str().unwrap(),
+            fast_pid_marker.to_str().unwrap(),
+            slow_pid_marker.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        wait_for_path(&path_marker, Duration::from_secs(5))
+            && wait_for_path(&fast_pid_marker, Duration::from_secs(5))
+            && wait_for_path(&slow_pid_marker, Duration::from_secs(5)),
+        "multi descendant script did not start"
+    );
+    let temp_path = fs::read_to_string(&path_marker).unwrap();
+    let fast_pid: libc::pid_t = fs::read_to_string(&fast_pid_marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let slow_pid: libc::pid_t = fs::read_to_string(&slow_pid_marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "envseal exited before the slow descendant finished"
+    );
+    assert!(
+        Path::new(&temp_path).exists(),
+        "secret temp file disappeared while the slow descendant was running"
+    );
+    assert!(
+        wait_for_pid_gone(fast_pid, Duration::from_secs(2)),
+        "fast descendant survived"
+    );
+
+    let status = wait_child_timeout(&mut child, Duration::from_secs(5))
+        .expect("envseal did not exit after all descendants finished");
+    assert_eq!(status.code(), Some(5));
+    assert!(
+        !Path::new(&temp_path).exists(),
+        "secret temp file survived multi descendant cleanup: {temp_path}"
+    );
+    assert!(
+        wait_for_pid_gone(slow_pid, Duration::from_secs(2)),
+        "slow descendant survived session cleanup"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_signal_after_primary_exit_escalates_for_stubborn_descendant() {
+    use std::time::{Duration, Instant};
+
+    let harness = FileTestHarness::new();
+    set_test_file_secret(
+        &harness,
+        "STUBBORN_LATE_CERT",
+        "STUBBORN_LATE_CERT_PATH",
+        b"stubborn-late-secret",
+    );
+
+    let stubborn = harness.local_dir.join("stubborn_late_loop.sh");
+    write_test_script(
+        &stubborn,
+        "#!/bin/sh\ntrap '' INT TERM HUP QUIT\nprintf '%s' \"$$\" > \"$1\"\nwhile :; do sleep 1; done\n",
+    );
+    let script = harness.local_dir.join("stubborn_late_primary.sh");
+    write_test_script(
+        &script,
+        "#!/bin/sh\nsh \"$3\" \"$2\" &\nwhile [ ! -s \"$2\" ]; do sleep 0.02; done\nprintf '%s' \"$STUBBORN_LATE_CERT_PATH\" > \"$1\"\nexit 0\n",
+    );
+    let path_marker = harness.local_dir.join("stubborn_late_temp_path.txt");
+    let pid_marker = harness.local_dir.join("stubborn_late_descendant_pid.txt");
+
+    let mut child = spawn_envseal_raw(
+        &harness,
+        &[
+            "run",
+            "--",
+            script.to_str().unwrap(),
+            path_marker.to_str().unwrap(),
+            pid_marker.to_str().unwrap(),
+            stubborn.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        wait_for_path(&path_marker, Duration::from_secs(5))
+            && wait_for_path(&pid_marker, Duration::from_secs(5)),
+        "stubborn late-descendant script did not start"
+    );
+    let temp_path = fs::read_to_string(&path_marker).unwrap();
+    let descendant_pid: libc::pid_t = fs::read_to_string(&pid_marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "envseal exited before its stubborn orphaned descendant"
+    );
+
+    let started = Instant::now();
     unsafe {
+        assert_eq!(libc::kill(child.id() as libc::pid_t, libc::SIGTERM), 0);
+    }
+    wait_child_timeout(&mut child, Duration::from_secs(6))
+        .expect("stubborn late-descendant session did not escalate to SIGKILL");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1500),
+        "escalated before grace period: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "escalation took too long: {elapsed:?}"
+    );
+    assert!(
+        !Path::new(&temp_path).exists(),
+        "secret temp file survived stubborn late cleanup: {temp_path}"
+    );
+    assert!(
+        wait_for_pid_gone(descendant_pid, Duration::from_secs(2)),
+        "stubborn late descendant survived session cleanup"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_coalesced_signals_escalate_immediately() {
+    use std::time::{Duration, Instant};
+
+    let harness = FileTestHarness::new();
+    set_test_file_secret(
+        &harness,
+        "COALESCED_CERT",
+        "COALESCED_CERT_PATH",
+        b"coalesced-secret",
+    );
+
+    let script = harness.local_dir.join("coalesced_signals.sh");
+    write_test_script(
+        &script,
+        "#!/bin/sh\ntrap '' INT TERM HUP QUIT\nprintf '%s' \"$COALESCED_CERT_PATH\" > \"$1\"\nsleep 30 &\nprintf '%s' \"$!\" > \"$2\"\nwhile :; do sleep 1; done\n",
+    );
+    let path_marker = harness.local_dir.join("coalesced_temp_path.txt");
+    let pid_marker = harness.local_dir.join("coalesced_descendant_pid.txt");
+
+    let mut child = spawn_envseal_raw(
+        &harness,
+        &[
+            "run",
+            "--",
+            script.to_str().unwrap(),
+            path_marker.to_str().unwrap(),
+            pid_marker.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        wait_for_path(&path_marker, Duration::from_secs(5))
+            && wait_for_path(&pid_marker, Duration::from_secs(5)),
+        "coalesced-signal script did not start"
+    );
+    let temp_path = fs::read_to_string(&path_marker).unwrap();
+    let descendant_pid: libc::pid_t = fs::read_to_string(&pid_marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let started = Instant::now();
+    unsafe {
+        assert_eq!(libc::kill(child.id() as libc::pid_t, libc::SIGTERM), 0);
         assert_eq!(libc::kill(child.id() as libc::pid_t, libc::SIGINT), 0);
     }
-    let status = wait_child_timeout(&mut child, Duration::from_secs(5))
-        .expect("envseal run did not exit after SIGINT");
-    assert!(!status.success());
+    wait_child_timeout(&mut child, Duration::from_secs(3))
+        .expect("coalesced signals did not escalate to SIGKILL");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "coalesced second signal waited for grace period: {elapsed:?}"
+    );
+    assert!(
+        !Path::new(&temp_path).exists(),
+        "secret temp file survived coalesced-signal cleanup: {temp_path}"
+    );
+    assert!(
+        wait_for_pid_gone(descendant_pid, Duration::from_secs(2)),
+        "coalesced-signal descendant survived session cleanup"
+    );
+}
 
-    let mut gone = false;
-    for _ in 0..100 {
-        let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
-        if !alive {
-            gone = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+#[cfg(unix)]
+#[test]
+fn test_run_waits_for_descendant_with_closed_stdio() {
+    use std::time::Duration;
+
+    let harness = FileTestHarness::new();
+    set_test_file_secret(
+        &harness,
+        "CLOSED_CERT",
+        "CLOSED_CERT_PATH",
+        b"closed-secret",
+    );
+
+    let script = harness.local_dir.join("closed_stdio_linger.sh");
+    write_test_script(
+        &script,
+        "#!/bin/sh\nprintf '%s' \"$CLOSED_CERT_PATH\" > \"$1\"\nsleep 1 0<&- 1>&- 2>&- &\nprintf '%s' \"$!\" > \"$2\"\nexit 0\n",
+    );
+    let path_marker = harness.local_dir.join("closed_temp_path.txt");
+    let pid_marker = harness.local_dir.join("closed_descendant_pid.txt");
+
+    let mut child = spawn_envseal_raw(
+        &harness,
+        &[
+            "run",
+            "--",
+            script.to_str().unwrap(),
+            path_marker.to_str().unwrap(),
+            pid_marker.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        wait_for_path(&path_marker, Duration::from_secs(5))
+            && wait_for_path(&pid_marker, Duration::from_secs(5)),
+        "closed-stdio run script did not start"
+    );
+    let temp_path = fs::read_to_string(&path_marker).unwrap();
+    let descendant_pid: libc::pid_t = fs::read_to_string(&pid_marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "envseal exited before a descendant with closed stdio"
+    );
+    assert!(
+        Path::new(&temp_path).exists(),
+        "secret temp file disappeared while closed-stdio descendant was running"
+    );
+
+    let status = wait_child_timeout(&mut child, Duration::from_secs(5))
+        .expect("envseal did not exit after closed-stdio descendant finished");
+    assert!(status.success());
+    assert!(
+        !Path::new(&temp_path).exists(),
+        "secret temp file survived closed-stdio session cleanup: {temp_path}"
+    );
+    assert!(
+        wait_for_pid_gone(descendant_pid, Duration::from_secs(2)),
+        "closed-stdio descendant survived session cleanup"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_escalates_to_sigkill_after_grace_period() {
+    use std::time::{Duration, Instant};
+
+    let harness = FileTestHarness::new();
+    set_test_file_secret(
+        &harness,
+        "STUBBORN_CERT",
+        "STUBBORN_CERT_PATH",
+        b"stubborn-secret",
+    );
+
+    let script = harness.local_dir.join("stubborn.sh");
+    write_test_script(
+        &script,
+        "#!/bin/sh\ntrap '' INT TERM HUP QUIT\nprintf '%s' \"$STUBBORN_CERT_PATH\" > \"$1\"\nsleep 30 &\nprintf '%s' \"$!\" > \"$2\"\nwhile :; do sleep 1; done\n",
+    );
+    let path_marker = harness.local_dir.join("stubborn_temp_path.txt");
+    let pid_marker = harness.local_dir.join("stubborn_descendant_pid.txt");
+
+    let mut child = spawn_envseal_raw(
+        &harness,
+        &[
+            "run",
+            "--",
+            script.to_str().unwrap(),
+            path_marker.to_str().unwrap(),
+            pid_marker.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        wait_for_path(&path_marker, Duration::from_secs(5))
+            && wait_for_path(&pid_marker, Duration::from_secs(5)),
+        "stubborn run script did not start"
+    );
+    let temp_path = fs::read_to_string(&path_marker).unwrap();
+    let descendant_pid: libc::pid_t = fs::read_to_string(&pid_marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let started = Instant::now();
+    unsafe {
+        assert_eq!(libc::kill(child.id() as libc::pid_t, libc::SIGTERM), 0);
     }
-    if !gone {
-        unsafe {
-            libc::kill(grandchild_pid, libc::SIGKILL);
-        }
+    let status = wait_child_timeout(&mut child, Duration::from_secs(8))
+        .expect("stubborn session did not escalate to SIGKILL");
+    let elapsed = started.elapsed();
+    assert!(!status.success());
+    assert!(
+        elapsed >= Duration::from_millis(1500),
+        "escalated before grace period: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "escalation took too long: {elapsed:?}"
+    );
+    assert!(
+        !Path::new(&temp_path).exists(),
+        "secret temp file survived stubborn session cleanup: {temp_path}"
+    );
+    assert!(
+        wait_for_pid_gone(descendant_pid, Duration::from_secs(2)),
+        "stubborn descendant survived session cleanup"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_second_signal_escalates_immediately() {
+    use std::time::{Duration, Instant};
+
+    let harness = FileTestHarness::new();
+    set_test_file_secret(
+        &harness,
+        "DOUBLE_CERT",
+        "DOUBLE_CERT_PATH",
+        b"double-signal-secret",
+    );
+
+    let script = harness.local_dir.join("double_signal.sh");
+    write_test_script(
+        &script,
+        "#!/bin/sh\ntrap '' INT TERM HUP QUIT\nprintf '%s' \"$DOUBLE_CERT_PATH\" > \"$1\"\nsleep 30 &\nprintf '%s' \"$!\" > \"$2\"\nwhile :; do sleep 1; done\n",
+    );
+    let path_marker = harness.local_dir.join("double_temp_path.txt");
+    let pid_marker = harness.local_dir.join("double_descendant_pid.txt");
+
+    let mut child = spawn_envseal_raw(
+        &harness,
+        &[
+            "run",
+            "--",
+            script.to_str().unwrap(),
+            path_marker.to_str().unwrap(),
+            pid_marker.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        wait_for_path(&path_marker, Duration::from_secs(5))
+            && wait_for_path(&pid_marker, Duration::from_secs(5)),
+        "double-signal run script did not start"
+    );
+    let temp_path = fs::read_to_string(&path_marker).unwrap();
+    let descendant_pid: libc::pid_t = fs::read_to_string(&pid_marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    unsafe {
+        assert_eq!(libc::kill(child.id() as libc::pid_t, libc::SIGTERM), 0);
     }
-    assert!(gone, "background descendant survived interrupt");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "stubborn primary exited before second signal"
+    );
+    let second_signal = Instant::now();
+    unsafe {
+        assert_eq!(libc::kill(child.id() as libc::pid_t, libc::SIGTERM), 0);
+    }
+    wait_child_timeout(&mut child, Duration::from_secs(3))
+        .expect("second signal did not escalate to SIGKILL");
+    let elapsed = second_signal.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "second signal waited for grace period: {elapsed:?}"
+    );
+    assert!(
+        !Path::new(&temp_path).exists(),
+        "secret temp file survived double-signal cleanup: {temp_path}"
+    );
+    assert!(
+        wait_for_pid_gone(descendant_pid, Duration::from_secs(2)),
+        "double-signal descendant survived session cleanup"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_propagates_exit_status_and_signal_exit_code() {
+    let harness = FileTestHarness::new();
+
+    harness
+        .cmd()
+        .args(["run", "--", "sh", "-c", "exit 0"])
+        .assert()
+        .success();
+    harness
+        .cmd()
+        .args(["run", "--", "sh", "-c", "exit 42"])
+        .assert()
+        .code(42);
+    harness
+        .cmd()
+        .args(["run", "--", "sh", "-c", "kill -TERM $$"])
+        .assert()
+        .code(143);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_spawn_failure_removes_temp_secrets() {
+    let harness = FileTestHarness::new();
+    set_test_file_secret(
+        &harness,
+        "SPAWN_FAIL_CERT",
+        "SPAWN_FAIL_CERT_PATH",
+        b"spawn-failure-secret",
+    );
+    let isolated_tmp = harness.local_dir.join("isolated-tmp");
+    fs::create_dir_all(&isolated_tmp).unwrap();
+
+    let result = harness
+        .cmd()
+        .env("TMPDIR", &isolated_tmp)
+        .env("ENVSEAL_SESSION_LOG", "1")
+        .args(["run", "--", "envseal-no-such-command-xyz"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Failed to execute command"));
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(
+        !stderr.contains("session started"),
+        "unexpected log: {stderr}"
+    );
+    let leftovers: Vec<_> = fs::read_dir(&isolated_tmp)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp secrets leaked on spawn failure: {leftovers:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_session_log_tracks_background_descendant_lifecycle() {
+    use std::time::Duration;
+
+    let harness = FileTestHarness::new();
+    set_test_file_secret(
+        &harness,
+        "LIFECYCLE_CERT",
+        "LIFECYCLE_CERT_PATH",
+        b"lifecycle-secret",
+    );
+
+    let script = harness.local_dir.join("logged_linger.sh");
+    write_test_script(
+        &script,
+        "#!/bin/sh\nprintf '%s' \"$LIFECYCLE_CERT_PATH\" > \"$1\"\nsleep 1 &\nprintf '%s' \"$!\" > \"$2\"\nexit 0\n",
+    );
+    let path_marker = harness.local_dir.join("lifecycle_temp_path.txt");
+    let pid_marker = harness.local_dir.join("lifecycle_descendant_pid.txt");
+    let log_path = harness.local_dir.join("session-lifecycle.log");
+    let log_file = File::create(&log_path).unwrap();
+
+    let mut cmd = raw_envseal_cmd(
+        &harness,
+        &[
+            "run",
+            "--",
+            script.to_str().unwrap(),
+            path_marker.to_str().unwrap(),
+            pid_marker.to_str().unwrap(),
+        ],
+        &[("ENVSEAL_SESSION_LOG", "1")],
+    );
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log_file);
+    let mut child = cmd.spawn().expect("failed to spawn envseal");
+
+    assert!(
+        wait_for_path(&path_marker, Duration::from_secs(5))
+            && wait_for_path(&pid_marker, Duration::from_secs(5)),
+        "logged run script did not start"
+    );
+    let temp_path = fs::read_to_string(&path_marker).unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    let active_log = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        active_log.contains("[envseal] session started (pid="),
+        "missing active session log: {active_log}"
+    );
+    assert!(
+        !active_log.contains("session ended"),
+        "session ended while descendant was still running: {active_log}"
+    );
+    assert!(
+        !active_log.contains("temp secrets removed"),
+        "secrets removed while descendant was still running: {active_log}"
+    );
+    assert!(
+        Path::new(&temp_path).exists(),
+        "temp secret disappeared while descendant was running"
+    );
+
+    let status = wait_child_timeout(&mut child, Duration::from_secs(5))
+        .expect("logged session did not finish after descendant exited");
+    assert!(status.success());
+    let final_log = fs::read_to_string(&log_path).unwrap();
+    let started = final_log
+        .find("[envseal] session started (pid=")
+        .unwrap_or_else(|| panic!("missing start log: {final_log}"));
+    let ended = final_log
+        .find("[envseal] session ended")
+        .unwrap_or_else(|| panic!("missing end log: {final_log}"));
+    let removed = final_log
+        .find("[envseal] temp secrets removed")
+        .unwrap_or_else(|| panic!("missing cleanup log: {final_log}"));
+    assert!(
+        started < ended && ended < removed,
+        "unexpected lifecycle order: {final_log}"
+    );
+    assert!(!final_log.contains(&temp_path));
+    assert!(!final_log.contains("lifecycle-secret"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_session_log_is_opt_in_and_hides_secrets() {
+    let harness = FileTestHarness::new();
+    let secret_file = harness.local_dir.join("session-secret.txt");
+    fs::write(&secret_file, b"session-log-secret-value").unwrap();
+    harness
+        .cmd()
+        .args([
+            "set",
+            "SESSION_LOG_SECRET",
+            "--file",
+            secret_file.to_str().unwrap(),
+            "--env-var",
+            "SESSION_LOG_SECRET_PATH",
+        ])
+        .assert()
+        .success();
+
+    let logged = harness
+        .cmd()
+        .env("ENVSEAL_SESSION_LOG", "1")
+        .args([
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s' \"$SESSION_LOG_SECRET_PATH\"",
+        ])
+        .assert()
+        .success();
+    let output = logged.get_output();
+    let temp_path = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let started = stderr
+        .find("[envseal] session started (pid=")
+        .unwrap_or_else(|| panic!("missing session start log: {stderr}"));
+    let ended = stderr
+        .find("[envseal] session ended")
+        .unwrap_or_else(|| panic!("missing session end log: {stderr}"));
+    let removed = stderr
+        .find("[envseal] temp secrets removed")
+        .unwrap_or_else(|| panic!("missing temp secret cleanup log: {stderr}"));
+    assert!(
+        started < ended && ended < removed,
+        "unexpected log order: {stderr}"
+    );
+    assert!(stderr.contains(", pgid="), "missing pgid: {stderr}");
+    assert!(!temp_path.is_empty());
+    assert!(!stderr.contains(temp_path.as_ref()));
+    assert!(!stderr.contains("session-log-secret-value"));
+
+    for value in [None, Some("0"), Some("true"), Some("")] {
+        let mut cmd = harness.cmd();
+        if let Some(value) = value {
+            cmd.env("ENVSEAL_SESSION_LOG", value);
+        }
+        let quiet = cmd.args(["run", "--", "true"]).assert().success();
+        let quiet_stderr = String::from_utf8_lossy(&quiet.get_output().stderr);
+        assert!(
+            !quiet_stderr.contains("[envseal] session"),
+            "logged for value {value:?}: {quiet_stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_edit_does_not_wait_for_background_helper() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let harness = FileTestHarness::new();
+    harness
+        .cmd()
+        .args(["set", "PLAIN_KEY"])
+        .write_stdin("value")
+        .assert()
+        .success();
+
+    let helper_pid = harness.local_dir.join("helper_pid.txt");
+    let editor = harness.local_dir.join("helper_editor.sh");
+    fs::write(
+        &editor,
+        format!(
+            "#!/bin/sh\nsh -c 'sleep 30 & printf \"%s %s\" \"$$\" \"$!\" > \"{}\"; wait' &\nwhile [ ! -s '{}' ]; do sleep 0.02; done\nexit 0\n",
+            helper_pid.display(),
+            helper_pid.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut child = spawn_envseal_raw(&harness, &["edit"], &[("EDITOR", editor.to_str().unwrap())]);
+    let status = wait_child_timeout(&mut child, Duration::from_secs(5))
+        .expect("edit waited for a background editor helper");
+    assert!(status.success());
+    assert!(wait_for_path(&helper_pid, Duration::from_secs(1)));
+    let pids: Vec<libc::pid_t> = fs::read_to_string(&helper_pid)
+        .unwrap()
+        .split_whitespace()
+        .map(|pid| pid.parse().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 2, "expected helper and nested helper pids");
+    for pid in pids {
+        let mut gone = false;
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !gone {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(gone, "background editor helper {pid} survived edit cleanup");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_edit_failure_kills_background_helper_and_removes_temp() {
+    use std::time::Duration;
+
+    let harness = FileTestHarness::new();
+    harness
+        .cmd()
+        .args(["set", "EDIT_FAIL_KEY"])
+        .write_stdin("original")
+        .assert()
+        .success();
+
+    let temp_marker = harness.local_dir.join("edit_failure_temp.txt");
+    let helper_marker = harness.local_dir.join("edit_failure_helper.pid");
+    let editor = harness.local_dir.join("failing_editor.sh");
+    write_test_script(
+        &editor,
+        &format!(
+            "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\nsleep 30 &\nprintf '%s' \"$!\" > '{}'\nexit 9\n",
+            temp_marker.display(),
+            helper_marker.display()
+        ),
+    );
+
+    harness
+        .cmd()
+        .env("EDITOR", editor.to_str().unwrap())
+        .arg("edit")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Editor exited with error status"));
+
+    let temp_path = fs::read_to_string(&temp_marker).unwrap();
+    assert!(
+        !Path::new(&temp_path).exists(),
+        "edit temp file leaked after editor failure: {temp_path}"
+    );
+    let helper_pid: libc::pid_t = fs::read_to_string(&helper_marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        wait_for_pid_gone(helper_pid, Duration::from_secs(2)),
+        "background editor helper survived editor failure"
+    );
+    harness
+        .cmd()
+        .args(["get", "EDIT_FAIL_KEY"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("EDIT_FAIL_KEY: original"));
 }
 
 #[test]

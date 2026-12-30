@@ -13,7 +13,7 @@ pub fn cmd_init(
     if local && global {
         anyhow::bail!("Cannot specify both --local and --global flags!");
     }
-    let local = !global; // Prefering local
+    let local = !global; // Default to the local vault unless --global is set.
     let target_path = Vault::resolve_path(local, global, pref)?;
 
     if target_path.exists() {
@@ -48,7 +48,7 @@ pub fn cmd_init(
     );
 
     if !global && (init_git || is_git_repo()) {
-        // Warn git setup prblms
+        // Git setup is best-effort; warn and continue.
         if let Err(e) = sync_repo_git_conf(init_git) {
             eprintln!("[git] warning: {e:#}");
         }

@@ -44,7 +44,7 @@ pub struct Entry {
     pub file_mode: Option<u32>,
 }
 
-// Support string format for text secrets and table format for file secrets
+/// Serializes text entries as "nonce:ciphertext" and file entries as tables.
 impl Serialize for Entry {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -81,7 +81,7 @@ impl Serialize for Entry {
     }
 }
 
-// Support both nonce:ciphertext and table format
+/// Deserializes either "nonce:ciphertext" strings or file-entry tables.
 impl<'de> Deserialize<'de> for Entry {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -236,7 +236,7 @@ struct SignableVault<'a> {
     pub signature: &'a [u8],
 }
 
-/// Represents the fully decrypted state of a secret
+/// Represents the fully decrypted state of a secret.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum DecryptedValue {
     Text(Zeroizing<String>),
@@ -248,7 +248,7 @@ pub enum DecryptedValue {
     },
 }
 
-/// Metadata for listing secrets
+/// Summary metadata for a listed secret.
 pub struct SecretInfo {
     pub name: String,
     pub is_file: bool,
@@ -605,7 +605,7 @@ impl Vault {
         format!("master_{}", hex::encode(hasher.finalize()))
     }
 
-    /// v6 legacy socpes
+    /// Legacy v6 scope derived only from the vault public key.
     pub fn legacy_master_scope(&self) -> String {
         self.vault_identity_scope()
     }
@@ -772,7 +772,7 @@ impl Vault {
         result
     }
 
-    /// Load a vault while holding the exclusive lock until the returned guard is dropped.
+    /// Loads a vault while holding the exclusive lock until the returned guard is dropped.
     pub fn load_for_update(force_global: bool, pref: Option<&str>) -> Result<(Self, VaultLock)> {
         let path = Self::resolve_path(false, force_global, pref)?;
         if !path.exists() {
@@ -842,7 +842,7 @@ impl Vault {
         result
     }
 
-    /// Write the vault while the caller already holds the exclusive lock from `load_for_update`.
+    /// Writes the vault while the caller already holds the exclusive lock from `load_for_update`.
     pub fn save_unlocked(&self) -> Result<()> {
         let path = self.file_path.as_ref().context("Vault path not defined")?;
 
@@ -939,7 +939,7 @@ impl Vault {
         Ok(())
     }
 
-    /// Validate environment-variable bindings in every group and tag scope.
+    /// Validates environment-variable bindings in every group and tag scope.
     pub fn validate_bindings(&self) -> Result<()> {
         for (group_name, group) in &self.entries {
             validate_scope_bindings(group_name, BASE_TAG, &group.base, None)?;
@@ -971,7 +971,7 @@ impl Vault {
         bindings
     }
 
-    // Only used when merging file secrets
+    /// Stores a file secret entry and re-signs the vault.
     pub fn set_file_entry_raw(
         &mut self,
         keys: &VaultKeys,
@@ -1402,7 +1402,7 @@ impl Vault {
             envelope::wrap_vault_payload(&new_master_dek, &keys.signing_key, &self.recipients)?;
 
         for (g_name, g_entry) in self.entries.iter_mut() {
-            // Rotate base
+            // Re-encrypt base entries under the new master key.
             let base_scope_dek = crypto::derive_scope_dek(&new_master_dek, g_name, BASE_TAG);
             let old_base_scope_dek = crypto::derive_scope_dek(&keys.master_dek, g_name, BASE_TAG);
             for (k, entry) in g_entry.base.iter_mut() {
@@ -1419,7 +1419,7 @@ impl Vault {
                 entry.ciphertext = c;
             }
 
-            // Rotate tags
+            // Re-encrypt tag entries under the new master key.
             for (t_name, t_entry) in g_entry.tags.iter_mut() {
                 let tag_scope_dek = crypto::derive_scope_dek(&new_master_dek, g_name, t_name);
                 let old_tag_scope_dek = crypto::derive_scope_dek(&keys.master_dek, g_name, t_name);
@@ -1466,7 +1466,7 @@ impl Vault {
         Ok(tags)
     }
 
-    /// Lists secrets with rich metadata (is_file, env_name)
+    /// Lists secrets with file metadata (is_file, env_name).
     pub fn list_secrets(&self, group: Option<&str>, tag: Option<&str>) -> Result<Vec<SecretInfo>> {
         let group_name = self.resolve_group_name(group)?;
         let active_tag = tag.unwrap_or(BASE_TAG);

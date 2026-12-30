@@ -21,14 +21,12 @@ fn recipient_key(raw: &str) -> &str {
     raw.split('#').next().unwrap_or(raw).trim()
 }
 
-// caps stdin and file inputs at 64KB, update if needed
+/// Reads recipient keys from GitHub, stdin, a file, or a literal key.
 fn read_recipient_input(target: &str) -> Result<String> {
-    // if start with @ fetch ssh keys from github
     if let Some(username) = target.strip_prefix('@') {
         if !is_valid_github_username(username) {
             anyhow::bail!("Invalid GitHub username '@{username}'");
         }
-        // calls curl to fetch GitHub keys
         let mut cmd = Command::new("curl");
         strip_envseal_env(&mut cmd);
         let mut child = cmd
@@ -125,7 +123,7 @@ pub fn cmd_add(target: &str, global: bool, pref: Option<&str>, allow_env: bool) 
         return Ok(());
     }
 
-    // Unlock and verify existing envelope integrity before mutating recipients
+    // Verify the existing envelope before mutating recipients.
     let keys = vault.unlock(allow_env)?;
     let added = to_add.len();
     vault.recipients.extend(to_add);
@@ -160,7 +158,7 @@ pub fn cmd_list(global: bool, pref: Option<&str>) -> Result<()> {
 pub fn cmd_remove(target: &str, global: bool, pref: Option<&str>, allow_env: bool) -> Result<()> {
     let (mut vault, _lock) = Vault::load_for_update(global, pref)?;
 
-    // linear scan over recipients
+    // Resolve by index, key, or case-insensitive name.
     let idx = if let Ok(i) = target.parse::<usize>() {
         if i < vault.recipients.len() {
             Some(i)

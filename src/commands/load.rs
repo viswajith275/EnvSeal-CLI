@@ -100,7 +100,7 @@ pub fn cmd_load(
                 text_envs.insert(key, val);
             }
             DecryptedValue::File { env_name, .. } => {
-                // Informational warnings on stderr never pollute stdout eval pipelines
+                // Warn on stderr so stdout remains safe for shell evaluation.
                 eprintln!(
                     "Warning: Skipping file secret '{key}' (${env_name}), 'envseal load' only exports text variables, Use 'envseal run' or 'envseal get' instead for file secrets"
                 );

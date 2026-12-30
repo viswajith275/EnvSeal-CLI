@@ -41,7 +41,8 @@ fn load_token_file(path: &str) -> Result<Zeroizing<String>> {
 }
 
 fn looks_like_token_path(raw: &str) -> bool {
-    // shortcut: ambiguous token-like names (envseal-prefixed or two-dot) are treated as tokens; upgrade to an explicit --token-file flag if such file paths matter.
+    // Treat path separators, a leading dot, and non-envseal strings without
+    // exactly two dots as token file paths.
     raw.contains('/')
         || raw.contains('\\')
         || raw.starts_with('.')
@@ -75,7 +76,7 @@ impl<'a> OverrideVals<'a> {
     }
 }
 
-// helper which analyse and parse token, stdin and token path
+/// Resolves a token from the CLI, `-` for stdin, a file, or `ENVSEAL_TOKEN`.
 pub fn load_token(cli_token: Option<&str>) -> Result<Option<Zeroizing<String>>> {
     if let Some(target) = cli_token {
         let trimmed = target.trim();
@@ -105,7 +106,7 @@ pub fn load_token(cli_token: Option<&str>) -> Result<Option<Zeroizing<String>>> 
     Ok(None)
 }
 
-/// Returns the current Git branch when it has a matching tag in the vault
+/// Returns the current branch if it has a non-empty tag in the vault.
 pub fn auto_tag(vault: &Vault, group: Option<&str>, tag: Option<&str>) -> Option<String> {
     if tag.is_some() {
         return tag.map(str::to_string);
@@ -132,7 +133,7 @@ pub fn auto_tag(vault: &Vault, group: Option<&str>, tag: Option<&str>) -> Option
         .then_some(branch)
 }
 
-/// Universally resolves variables, seamlessly switching between Token and Age
+/// Resolves decrypted values from an offline token or the vault keys.
 pub fn resolve_environment(
     vault: &Vault,
     group: Option<&str>,
@@ -211,13 +212,13 @@ fn apply_global_overrides(
     let mut override_count = 0;
 
     if vals.with_global {
-        // fetch all keys and override local keys
+        // Overlay every global key.
         for (key, val) in available_globals {
             decrypted_envs.insert(key, val);
             override_count += 1;
         }
     } else {
-        // fetch the values of specified keys and override/insert them
+        // Overlay only the requested global keys.
         let mut missing = Vec::new();
         for key in requested_keys {
             if let Some(val) = available_globals.remove(key) {

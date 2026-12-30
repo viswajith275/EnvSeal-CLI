@@ -26,7 +26,7 @@ fn envseal_cmd(dir: &Path) -> Command {
     cmd
 }
 
-// uses default local recipient file for test fixture generation; upgrade path: isolate test runs with dedicated in-memory mock backend
+// Fixture generation uses the supplied recipient or the default local recipient.
 fn create_fixture_vault_with_key(
     path: &Path,
     recipient: Option<&str>,
@@ -966,7 +966,7 @@ fn test_branch_binding_and_precommit_shield() {
     let dir = tempdir().unwrap();
     let p = dir.path();
 
-    // shells out to git-setup CLI to ensure CWD isolation in multi-threaded test runners
+    // Use the CLI so git-setup runs in the project directory under parallel tests.
     envseal_cmd(p)
         .args(["git-setup", "--init"])
         .assert()
@@ -974,7 +974,7 @@ fn test_branch_binding_and_precommit_shield() {
     let hook = p.join(".git").join("hooks").join("pre-commit");
     assert!(hook.exists());
 
-    // Verify pre-commit rejects plaintext .env and accepts .envseal
+    // Verify the pre-commit hook rejects plaintext .env and accepts .envseal.
     let script = fs::read_to_string(&hook).unwrap();
     assert!(script.contains("grep -ivE '(\\.envseal|\\.example|\\.sample|\\.template|\\.dist)"));
 
@@ -1018,7 +1018,7 @@ fn test_branch_binding_and_precommit_shield() {
             .success());
     }
 
-    // Verify GitHub prefix routing syntax
+    // Verify '@' prefix routing syntax.
     let target = "@torvalds";
     assert_eq!(target.strip_prefix('@'), Some("torvalds"));
 }
@@ -1040,7 +1040,7 @@ fn test_cli_git_setup_rejects_symlinked_gitignore() {
     assert_eq!(fs::read_to_string(&victim).unwrap(), "preserve");
 }
 
-/// Isolated test harness providing both a local project directory and a mock OS config directory.
+/// Isolated test harness with project and mock config directories.
 struct OverlayTestHarness {
     _temp_dir: tempfile::TempDir,
     pub local_dir: PathBuf,
@@ -1070,7 +1070,7 @@ impl OverlayTestHarness {
         }
     }
 
-    /// Prepares an envseal command isolated from host system secrets and user configs.
+    /// Creates an envseal command isolated from host secrets and configs.
     fn cmd(&self) -> Command {
         let mut cmd = Command::cargo_bin("envseal").expect("Failed to locate envseal binary");
         cmd.current_dir(&self.local_dir);
@@ -1080,7 +1080,7 @@ impl OverlayTestHarness {
         cmd.env_remove("EDITOR");
         cmd.env("ENVSEAL_IDENTITY", &self.identity_sec);
 
-        // Direct OS configuration directories to our temporary config folder
+        // Point config directories at the temporary folder.
         cmd.env("XDG_CONFIG_HOME", &self.config_dir);
         cmd.env("HOME", &self.config_dir);
         cmd.env("USERPROFILE", &self.config_dir);
@@ -1090,19 +1090,19 @@ impl OverlayTestHarness {
 
     /// Initializes both local and global vaults with test secrets.
     fn bootstrap_dual_vaults(&self) {
-        // 1. Initialize local vault
+        // 1. Initialize the local vault.
         self.cmd()
             .args(["init", "-l", "-r", &self.recipient_pub])
             .assert()
             .success();
 
-        // 2. Initialize global vault
+        // 2. Initialize the global vault.
         self.cmd()
             .args(["init", "-G", "-r", &self.recipient_pub])
             .assert()
             .success();
 
-        // 3. Set local project secrets
+        // 3. Set local project secrets.
         self.cmd()
             .args(["set", "PROJECT_NAME"])
             .write_stdin("EnvSealApp")
@@ -1121,7 +1121,7 @@ impl OverlayTestHarness {
             .assert()
             .success();
 
-        // 4. Set personal secrets in global vault under group 'personal'
+        // 4. Set personal secrets in the global 'personal' group.
         self.cmd()
             .args(["set", "-G", "--group", "personal", "AWS_ACCESS_KEY_ID"])
             .write_stdin("AKIA_MY_PERSONAL_SANDBOX_KEY")
@@ -1141,7 +1141,7 @@ fn test_cli_override_flag_conflicts_and_validations() {
     let harness = OverlayTestHarness::new();
     harness.bootstrap_dual_vaults();
 
-    // 1. Cannot use --override and --with-global together (clap mutual exclusion)
+    // 1. Reject --override with --with-global (clap mutual exclusion).
     harness
         .cmd()
         .args([
@@ -1157,7 +1157,7 @@ fn test_cli_override_flag_conflicts_and_validations() {
         .failure()
         .stderr(predicate::str::contains("cannot be used with"));
 
-    // 2. Cannot use --override when already targeting global vault (-G)
+    // 2. Reject --override when targeting the global vault (-G).
     harness
         .cmd()
         .args(["run", "-G", "--override", "AWS_KEY", "--", "echo", "test"])
@@ -1167,7 +1167,7 @@ fn test_cli_override_flag_conflicts_and_validations() {
             "Cannot use --override or --with-global when operating directly on the global",
         ));
 
-    // 3. Cannot use --with-global when already targeting global vault (-G)
+    // 3. Reject --with-global when targeting the global vault (-G).
     harness
         .cmd()
         .args(["load", "-G", "--with-global"])
@@ -1177,7 +1177,7 @@ fn test_cli_override_flag_conflicts_and_validations() {
             "Cannot use --override or --with-global when operating directly on the global",
         ));
 
-    // 4. Cannot use --global-group when already targeting global vault (-G)
+    // 4. Reject --global-group when targeting the global vault (-G).
     harness
         .cmd()
         .args(["export", "-G", "--global-group", "personal"])
@@ -1285,7 +1285,7 @@ fn test_cli_run_selective_override_replaces_only_specified_keys() {
         ],
     );
 
-    // Run with selective override for AWS_ACCESS_KEY_ID
+    // Run with a selective override for AWS_ACCESS_KEY_ID.
     harness
         .cmd()
         .args([
@@ -1300,13 +1300,13 @@ fn test_cli_run_selective_override_replaces_only_specified_keys() {
         .args(&args)
         .assert()
         .success()
-        // Overridden by global vault
+        // Global vault overrides the key.
         .stdout(predicate::str::contains("AWS=AKIA_MY_PERSONAL_SANDBOX_KEY"))
-        // Maintained from local vault
+        // Local key is preserved.
         .stdout(predicate::str::contains(
             "DB=postgres://shared-cluster:5432/main",
         ))
-        // Unselected global keys must NOT be injected
+        // Unselected global keys are not injected.
         .stdout(predicate::str::contains("DEBUG=").and(predicate::str::contains("verbose").not()));
 }
 
@@ -1332,7 +1332,7 @@ fn test_cli_run_with_global_full_overlay() {
         ],
     );
 
-    // Run with full global overlay
+    // Run with the full global overlay.
     harness
         .cmd()
         .args([
@@ -1346,13 +1346,13 @@ fn test_cli_run_with_global_full_overlay() {
         .args(&args)
         .assert()
         .success()
-        // Global collided key wins
+        // Colliding global key wins.
         .stdout(predicate::str::contains("AWS=AKIA_MY_PERSONAL_SANDBOX_KEY"))
-        // Local project key retained
+        // Non-colliding local key is kept.
         .stdout(predicate::str::contains(
             "DB=postgres://shared-cluster:5432/main",
         ))
-        // Additional global key injected
+        // Extra global key is injected.
         .stdout(predicate::str::contains("DEBUG=verbose"));
 }
 
@@ -1361,7 +1361,7 @@ fn test_cli_link_directory_serves_as_default_override_group() {
     let harness = OverlayTestHarness::new();
     harness.bootstrap_dual_vaults();
 
-    // Link the current directory to 'personal' in the global vault
+    // Link the current directory to the global 'personal' group.
     harness
         .cmd()
         .args(["link", "personal"])
@@ -1374,7 +1374,7 @@ fn test_cli_link_directory_serves_as_default_override_group() {
     #[cfg(windows)]
     let (prog, args) = ("cmd.exe", vec!["/C", "echo AWS=%AWS_ACCESS_KEY_ID%"]);
 
-    // Run --override WITHOUT specifying --global-group; should resolve via link
+    // Resolve --global-group from the directory link.
     harness
         .cmd()
         .args(["run", "--override", "AWS_ACCESS_KEY_ID", "--", prog])
@@ -1389,7 +1389,7 @@ fn test_cli_global_tag_resolution_with_base_fallback() {
     let harness = OverlayTestHarness::new();
     harness.bootstrap_dual_vaults();
 
-    // Add a tagged secret inside the global vault's 'personal' group
+    // Add a tagged secret to the global 'personal' group.
     harness
         .cmd()
         .args([
@@ -1422,7 +1422,7 @@ fn test_cli_global_tag_resolution_with_base_fallback() {
         ],
     );
 
-    // Target the 'staging' tag inside the global group
+    // Run against the 'staging' tag in the global group.
     harness
         .cmd()
         .args([
@@ -1438,9 +1438,9 @@ fn test_cli_global_tag_resolution_with_base_fallback() {
         .args(&args)
         .assert()
         .success()
-        // Takes value from 'staging' tag
+        // Tagged value overrides base.
         .stdout(predicate::str::contains("AWS=AKIA_STAGING_PERSONAL_KEY"))
-        // Falls back to 'base' for secrets absent in 'staging'
+        // Base value fills in keys missing from the tag.
         .stdout(predicate::str::contains("DEBUG=verbose"));
 }
 
@@ -1454,7 +1454,7 @@ fn test_cli_missing_override_key_fails() {
     #[cfg(windows)]
     let (prog, args) = ("cmd.exe", vec!["/C", "echo DB=%DATABASE_URL%"]);
 
-    // Override a key that does not exist in the global vault
+    // Reject an override key missing from the global vault.
     harness
         .cmd()
         .args([
@@ -1479,7 +1479,7 @@ fn test_cli_missing_override_key_fails() {
 #[test]
 fn test_cli_missing_global_vault_errors_cleanly() {
     let harness = OverlayTestHarness::new();
-    // Initialize ONLY the local vault; global vault is not present
+    // Initialize only the local vault; no global vault exists.
     harness
         .cmd()
         .args(["init", "-l", "-r", &harness.recipient_pub])
@@ -1510,7 +1510,7 @@ fn test_cli_load_and_export_with_overrides() {
     let harness = OverlayTestHarness::new();
     harness.bootstrap_dual_vaults();
 
-    // 1. Test 'load' command output formatting
+    // 1. Verify 'load' output formatting.
     harness
         .cmd()
         .args([
@@ -1547,7 +1547,7 @@ fn test_cli_load_and_export_with_overrides() {
         ))
         .stderr(predicate::str::contains("Applied 1 override variable(s)"));
 
-    // 2. Test 'export' command file output
+    // 2. Verify 'export' writes the expected file.
     let export_file = harness.local_dir.join("personal_merged.env");
     harness
         .cmd()
@@ -1574,7 +1574,7 @@ fn test_cli_offline_token_with_global_overrides() {
     let harness = OverlayTestHarness::new();
     harness.bootstrap_dual_vaults();
 
-    // Generate an offline token scoped to PROJECT_NAME and AWS_ACCESS_KEY_ID
+    // Generate an offline token scoped to PROJECT_NAME and AWS_ACCESS_KEY_ID.
     let token_file = harness.local_dir.join("ci_scoped.token");
     harness
         .cmd()
@@ -1599,7 +1599,7 @@ fn test_cli_offline_token_with_global_overrides() {
         vec!["/C", "echo PROJ=%PROJECT_NAME% AWS=%AWS_ACCESS_KEY_ID%"],
     );
 
-    // Execute with offline token while overriding AWS credentials with personal ones
+    // Run with the token while overriding AWS credentials from the global vault.
     harness
         .cmd()
         .args([
@@ -1616,9 +1616,9 @@ fn test_cli_offline_token_with_global_overrides() {
         .args(&args)
         .assert()
         .success()
-        // Decrypted via offline token from local vault
+        // Decrypted from the local vault via the token.
         .stdout(predicate::str::contains("PROJ=EnvSealApp"))
-        // Overridden by personal global credentials
+        // AWS key comes from the global override.
         .stdout(predicate::str::contains("AWS=AKIA_MY_PERSONAL_SANDBOX_KEY"));
 }
 
@@ -1631,7 +1631,7 @@ fn test_cli_init_without_flags_defaults_to_local_vault() {
     let output = id_cmd.arg("recipient").arg("id").output().unwrap();
     let recipient_pub = String::from_utf8(output.stdout).unwrap().trim().to_string();
 
-    // Run `envseal init` with neither --local nor --global
+    // Run 'envseal init' without --local or --global.
     let mut init_cmd = envseal_cmd(temp_path);
     init_cmd
         .arg("init")
@@ -1640,10 +1640,10 @@ fn test_cli_init_without_flags_defaults_to_local_vault() {
         .assert()
         .success();
 
-    // Verify .envseal was created in the local directory
+    // Verify .envseal is created in the local directory.
     assert!(temp_path.join(".envseal").exists());
 
-    // Verify we can set and get secrets in this local vault
+    // Verify the new local vault accepts set and get.
     let mut set_cmd = envseal_cmd(temp_path);
     set_cmd
         .arg("set")
@@ -1676,7 +1676,7 @@ fn test_cli_recipient_github_username_sanitization() {
         .assert()
         .success();
 
-    // Invalid GitHub usernames with path traversal or illegal chars must be rejected
+    // Reject GitHub usernames with traversal or illegal characters.
     for invalid in &[
         "@../evil-path",
         "@invalid?user",
@@ -1707,7 +1707,7 @@ fn test_cli_stdin_oversized_secret_rejected() {
         .assert()
         .success();
 
-    // 65 KB stdin (exceeding 64 KB limit)
+    // Reject stdin input over the 64 KB limit.
     let oversized = "A".repeat(65 * 1024);
     let mut set_cmd = envseal_cmd(temp_path);
     set_cmd

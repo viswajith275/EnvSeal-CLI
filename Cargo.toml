@@ -25,7 +25,6 @@ tempfile = "3"
 hex = "0.4.3"
 toml = "1.1.5"
 age = { version = "0.12.1", features = ["armor", "cli-common", "ssh"] }
-ctrlc = { version = "3", features = ["termination"] }
 
 [dev-dependencies]
 assert_cmd = "2.0"
@@ -33,6 +32,9 @@ predicates = "3.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(not(unix))'.dependencies]
+ctrlc = { version = "3", features = ["termination"] }
 
 # Production Release Profile (optimized for binary footprint)
 [profile.release]

@@ -80,7 +80,7 @@ fn set_git_config(repo_root: &Path, key: &str, value: &str) -> Result<()> {
 }
 
 fn find_repo_root() -> Option<PathBuf> {
-    // path from git binary
+    // Ask git for the repository root first.
     if let Ok(output) = git_command()
         .args(["rev-parse", "--show-toplevel"])
         .output()
@@ -93,7 +93,7 @@ fn find_repo_root() -> Option<PathBuf> {
         }
     }
 
-    // fallback: traversing to top till a .git file is find
+    // Fall back to walking up to the nearest .git entry.
     let mut current = env::current_dir().ok()?;
     loop {
         let git_path = current.join(".git");
@@ -105,12 +105,11 @@ fn find_repo_root() -> Option<PathBuf> {
         }
     }
 
-    // returns null if any of them didnt work (.git file doesnt exist)
     None
 }
 
 pub fn sync_repo_git_conf(init_git: bool) -> Result<()> {
-    // find repo path and create a .git folder accordingly
+    // Locate the repository, initializing one when requested.
     let repo_root: PathBuf = match find_repo_root() {
         Some(root) => root,
         None => {
@@ -142,7 +141,7 @@ pub fn sync_repo_git_conf(init_git: bool) -> Result<()> {
         }
     };
 
-    // merge driver
+    // Register the envseal merge driver.
     set_git_config(
         &repo_root,
         "merge.envseal.name",
@@ -185,7 +184,7 @@ pub fn sync_repo_git_conf(init_git: bool) -> Result<()> {
         eprintln!("[git] added '{lock_rule}' to .gitignore to keep your workspace clean!!");
     }
 
-    // hook for checking .env files and plain secrets
+    // Install a pre-commit guard against plaintext .env files.
     let hooks_dir = git_command()
         .current_dir(&repo_root)
         .args(["rev-parse", "--git-path", "hooks"])
@@ -214,8 +213,7 @@ pub fn sync_repo_git_conf(init_git: bool) -> Result<()> {
     if !existing_hook.contains("envseal pre-commit hook") {
         fs::create_dir_all(&hooks_dir)?;
         let hook_content = r#"#!/bin/sh
-        # envseal pre-commit hook: prevent committing unsealed secrets and .env files
-        # Reject staged plaintext .env files (allow .envseal, .example, .sample, .template, .dist)
+        # envseal pre-commit hook: reject staged plaintext .env files (allow .envseal, .example, .sample, .template, .dist)
         staged_env=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACM -z | tr '\0' '\n' | grep -iE '(^|/)\.env(\.[^/]+)?$' | grep -ivE '(\.envseal|\.example|\.sample|\.template|\.dist)$')
         if [ -n "$staged_env" ]; then
             echo "[envseal] COMMIT REJECTED: Staged plaintext .env file(s) detected:" >&2

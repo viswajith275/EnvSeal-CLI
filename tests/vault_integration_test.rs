@@ -18,7 +18,7 @@ mod vault_integration_tests {
     use tempfile::{tempdir, TempDir};
     use zeroize::Zeroizing;
 
-    // serializes env-var mutations across test threads with a static mutex; upgrade path: isolate test runs with separate processes
+    // Serializes env-var mutations across parallel test threads.
     static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
     struct TestEnv {
@@ -796,7 +796,7 @@ mod vault_integration_tests {
         let mut vault = Vault::load_from_file(&env.vault_path).unwrap();
         let keys = vault.unlock(true).unwrap();
 
-        // links current process dir; upgrade path: pass link dir explicitly to link_group
+        // link_group uses the current directory; pass an explicit link path if the API gains one.
         let prev_dir = env::current_dir().unwrap();
         env::set_current_dir(temp_parent.path()).unwrap();
         vault
@@ -868,7 +868,7 @@ mod vault_integration_tests {
     #[test]
     fn test_resolve_environment_rejects_overrides_when_primary_is_global() {
         let env = TestEnv::new("seal-encrypted.toml");
-        // Initialize as a global vault (local = false, global = true)
+        // Create a global vault.
         Vault::init(vec![env.recipient.clone()], false, true, None).unwrap();
         let mut vault = Vault::load_from_file(&env.vault_path).unwrap();
         let keys = vault.unlock(true).unwrap();
@@ -884,7 +884,7 @@ mod vault_integration_tests {
             global_tag: None,
         };
 
-        // When primary vault is not local, overrides must be rejected
+        // Overrides are rejected when the primary vault is global.
         let result = resolve::resolve_environment(
             &vault,
             Some("personal"),
@@ -914,11 +914,11 @@ mod vault_integration_tests {
             .unwrap();
         vault.save().unwrap();
 
-        // 1. Unlock works before tampering
+        // 1. Verify unlock works before tampering.
         let initial_unlock = envseal::utils::unlock::sudo_unlock(&vault, None, true);
         assert!(initial_unlock.is_ok());
 
-        // 2. Tamper with the vault on disk by modifying ciphertext without updating signature
+        // 2. Tamper with ciphertext without updating the signature.
         vault.entries.get_mut("project").unwrap().base.insert(
             "MALICIOUS_KEY".to_string(),
             Entry {
@@ -931,10 +931,10 @@ mod vault_integration_tests {
         );
         vault.save().unwrap();
 
-        // 3. Reload the tampered vault
+        // 3. Reload the tampered vault.
         let tampered_vault = Vault::load(false, None).unwrap();
 
-        // 4. sudo_unlock must reject the tampered vault
+        // 4. Confirm sudo_unlock rejects the tampered vault.
         let result = envseal::utils::unlock::sudo_unlock(&tampered_vault, None, true);
         assert!(result.is_err());
         let err_msg = format!("{:#}", result.unwrap_err());
@@ -1216,7 +1216,8 @@ export EXPORTED_VAR='exported value'
             .args(["/C", "exit 7"])
             .spawn()
             .unwrap();
-        let status = envseal::utils::wait_for_child(&mut child).unwrap();
+        let status =
+            envseal::utils::wait_for_child(&mut child, envseal::utils::WaitMode::Shared).unwrap();
         assert_eq!(status.code(), Some(7));
     }
 

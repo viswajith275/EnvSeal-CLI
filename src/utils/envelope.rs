@@ -19,9 +19,9 @@ fn envseal_identity_path() -> Option<PathBuf> {
         .map(|dirs| dirs.config_dir().join("identity.txt"))
 }
 
-// identity file permissions use standard 0600 on Unix, but rely on default folder ACLs on Windows.
+/// Returns the default recipient key, creating an identity when needed.
 pub fn get_or_create_default_recipient() -> Result<String> {
-    // Check existing SSH public keys
+    // Prefer an existing SSH key.
     if let Some(home) = home_dir() {
         for name in &["id_ed25519.pub", "id_rsa.pub"] {
             let pub_path = home.join(".ssh").join(name);
@@ -37,7 +37,7 @@ pub fn get_or_create_default_recipient() -> Result<String> {
         }
     }
 
-    // Check existing envseal identity file
+    // Fall back to envseal's own identity file.
     let id_path = envseal_identity_path()
         .ok_or_else(|| anyhow!("Could not determine OS config directory"))?;
 
@@ -67,7 +67,7 @@ pub fn get_or_create_default_recipient() -> Result<String> {
         );
     }
 
-    // Fallback: Generate fresh Age identity inside envseal's config dir
+    // Create a new age identity in the config directory.
     if let Some(parent) = id_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -101,7 +101,7 @@ fn is_safe_identity_path(path: &std::path::Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_IDENTITY_FILE_SIZE)
 }
 
-/// Loads identities from each file independently so one malformed or unsupported key file cannot hide valid identities from the other files.
+/// Loads identities file by file so one bad file cannot hide valid keys.
 pub fn read_identity_files(files: &[String]) -> Vec<Box<dyn age::Identity>> {
     let mut identities: Vec<Box<dyn age::Identity>> = Vec::new();
     let mut stdin_guard = age::cli_common::StdinGuard::new(false);

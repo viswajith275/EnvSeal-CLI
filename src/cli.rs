@@ -27,7 +27,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum RecipientCommands {
-    /// Print your local public recipient key (auto-generates if missing)
+    /// Print the local recipient public key (auto-generates if missing)
     #[command(alias = "id")]
     Identity,
 
@@ -59,13 +59,13 @@ pub struct OverrideArgs {
         value_name = "KEY",
         conflicts_with = "with_global"
     )]
-    pub r#override: Vec<String>, // keyword or smthg add r# before
+    pub r#override: Vec<String>, // Raw identifier because "override" is a reserved keyword.
 
-    /// Overlay all keys from the global vault (global has more precedence)
+    /// Overlay all keys from the global vault (global takes precedence)
     #[arg(long = "with-global", conflicts_with = "override")]
     pub with_global: bool,
 
-    /// Which group inside the global vault to use (defaults to directory's linked group)
+    /// Group inside the global vault to use (defaults to the directory's linked group)
     #[arg(long = "global-group")]
     pub global_group: Option<String>,
 
@@ -100,7 +100,7 @@ pub enum Commands {
         #[arg(short, long)]
         git: bool,
 
-        /// Target recipient of this file
+        /// Recipient public key to encrypt the vault for
         #[arg(short, long)]
         recipient: Option<String>,
     },
@@ -187,11 +187,11 @@ pub enum Commands {
         /// Secret key name (e.g., STRIPE_SECRET_KEY)
         key: String,
 
-        /// Path of file to be encrypted
+        /// Path to the file to encrypt
         #[arg(long)]
         file: Option<PathBuf>,
 
-        /// Variable name where the path is to be set
+        /// Environment variable that receives the temporary file path
         #[arg(long)]
         env_var: Option<String>,
     },
@@ -210,7 +210,7 @@ pub enum Commands {
         #[arg(long)]
         token: Option<String>,
 
-        /// Output path for decrypting files
+        /// Destination path for decrypting a file secret
         #[arg(short, long, value_hint = ValueHint::FilePath)]
         out: Option<PathBuf>,
 
@@ -282,8 +282,8 @@ pub enum Commands {
 
     /// Execute a command with decrypted secrets injected into its environment
     ///
-    /// Spawns a child process with injected variables. Secrets never touch disk
-    /// or persist in shell history.
+    /// Spawns a child process with decrypted secrets injected. File secrets are
+    /// exposed as temporary paths and cleaned up on exit.
     #[command(alias = "exec")]
     Run {
         /// Target group (defaults to linked group)
@@ -364,7 +364,7 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = MergeStrategy::Fail)]
         strategy: MergeStrategy,
     },
-    /// Interactively edit vault secrets in your default editor!!
+    /// Interactively edit vault secrets in your default editor
     Edit {
         /// Target group (defaults to linked group)
         #[arg(short, long)]

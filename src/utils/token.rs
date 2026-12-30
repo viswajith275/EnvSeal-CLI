@@ -11,30 +11,30 @@ pub const MAX_TOKEN_PAYLOAD_SIZE: u64 = 4 * 1024 * 1024; // 4 MB
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum TokenKeyMaterial {
-    /// Token holds ONLY the pre-derived keys for specific variables
+    /// Pre-derived per-variable keys; the master key is never included.
     GranularKeys(HashMap<String, Zeroizing<Vec<u8>>>),
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct TokenPayload {
-    /// Scope (e.g, "group_project_tag_prod")
+    /// Serialized vault scope identifying group and tag.
     pub scope: String,
-    /// key material
+    /// Per-variable key material.
     pub key_material: TokenKeyMaterial,
-    /// Identity of the token creator / reason for creation
+    /// Token creator identifier or purpose.
     pub sub: String,
-    /// Issued at timestamp
+    /// Issued-at Unix timestamp.
     pub iat: u64,
-    /// Expiration time of token (Dont trust this can be manipulated)
+    /// Expiration Unix timestamp.
     pub exp: Option<u64>,
-    /// Custom description
+    /// Optional token description.
     pub description: Option<String>,
 }
 
 pub struct TokenManager;
 
 impl TokenManager {
-    /// Creates a self-contained Bearer Token containing the issuer public key
+    /// Creates a self-contained token containing the issuer public key.
     pub fn create(
         signing_key: &SigningKey,
         scope: &str,
@@ -65,7 +65,7 @@ impl TokenManager {
         let payload_b64 = Zeroizing::new(URL_SAFE_NO_PAD.encode(&*compressed_payload));
         let pk_b64 = URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes());
 
-        // self-contained 3-part token (verifing key, payload, signature)
+        // Token format: envseal_<issuer key>.<payload>.<signature>.
         let signed_data = Zeroizing::new(format!("{pk_b64}.{}", payload_b64.as_str()));
         let signature = signing_key.sign(signed_data.as_bytes());
         let signature_b64 = URL_SAFE_NO_PAD.encode(signature.to_bytes());

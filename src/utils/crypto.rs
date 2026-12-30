@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 pub const KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 12;
 
-/// Runs argon2 to output a variable output length
+/// Derives a scope-specific key from the master DEK with HKDF-SHA256.
 pub fn derive_scope_dek(
     master_dek: &[u8; KEY_LEN],
     group: &str,
@@ -34,14 +34,14 @@ pub fn derive_entry_key(scope_dek: &[u8; KEY_LEN], entry_name: &str) -> Zeroizin
     entry_key
 }
 
-/// Generates a purely random 32-byte DEK
+/// Generates a random 32-byte DEK.
 pub fn generate_dek() -> Zeroizing<[u8; KEY_LEN]> {
     let mut dek = [0u8; KEY_LEN];
     OsRng.fill_bytes(&mut dek);
     Zeroizing::new(dek)
 }
 
-/// Encrpts the plaintext bytes
+/// Encrypts plaintext with AES-256-GCM and returns the nonce and ciphertext.
 pub fn encrypt(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<([u8; NONCE_LEN], Vec<u8>)> {
     let cipher = Aes256Gcm::new(key.into());
     let mut nonce_bytes = [0u8; NONCE_LEN];
@@ -57,7 +57,7 @@ pub fn encrypt(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<([u8; NONCE_LEN]
     Ok((nonce_bytes, ciphertext))
 }
 
-/// decrypts the cipher text and returns plaintext as bytes
+/// Decrypts AES-256-GCM ciphertext.
 pub fn decrypt(key: &[u8; KEY_LEN], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
     let cipher = Aes256Gcm::new(key.into());
     let nonce = Nonce::try_from(nonce).map_err(|_| anyhow!("Invalid nonce length"))?;

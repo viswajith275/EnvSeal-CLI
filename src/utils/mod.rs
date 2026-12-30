@@ -2,6 +2,7 @@ pub mod crypto;
 pub mod envelope;
 pub mod git;
 pub mod resolve;
+pub mod session;
 pub mod token;
 pub mod unlock;
 pub mod vault;
@@ -10,10 +11,7 @@ use anyhow::{bail, Context, Result};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
-use std::time::{Duration, Instant};
+use std::process::Command;
 use tempfile::{NamedTempFile, TempDir};
 use zeroize::Zeroizing;
 
@@ -56,64 +54,10 @@ pub fn read_file_string_limited(path: &Path, limit: u64, label: &str) -> Result<
     read_string_limited(file, limit, &format!("{label} '{}'", path.display()))
 }
 
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-static INSTALL_HANDLER_ONCE: Once = Once::new();
-
-/// Trap interrupts so the parent stays alive to wait on/kill the child and drop temp files.
-pub fn install_interrupt_handler() {
-    INSTALL_HANDLER_ONCE.call_once(|| {
-        if let Err(err) = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst)) {
-            eprintln!("[envseal] warning: could not install interrupt handler: {err}");
-        }
-    });
-}
-
-#[cfg(unix)]
-fn signal_child_group(child: &mut Child, signal: i32) {
-    let pid = child.id() as libc::pid_t;
-    if unsafe { libc::kill(-pid, signal) } != 0 {
-        let _ = child.kill();
-    }
-}
-
-#[cfg(not(unix))]
-fn signal_child_group(child: &mut Child, _signal: i32) {
-    let _ = child.kill();
-}
-
-pub fn wait_for_child(child: &mut Child) -> std::io::Result<ExitStatus> {
-    // Poll quickly for the first second so short-lived commands don't pay backoff latency,
-    // then slow down to keep idle CPU usage low for long-running children.
-    let mut polls = 0u32;
-    let mut interrupted_at: Option<Instant> = None;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            if interrupted_at.is_some() {
-                // The direct child can exit while background descendants ignore SIGINT.
-                #[cfg(unix)]
-                signal_child_group(child, libc::SIGKILL);
-                #[cfg(not(unix))]
-                signal_child_group(child, 0);
-            }
-            return Ok(status);
-        }
-        if INTERRUPTED.swap(false, Ordering::SeqCst) {
-            interrupted_at.get_or_insert_with(Instant::now);
-            #[cfg(unix)]
-            signal_child_group(child, libc::SIGINT);
-            #[cfg(not(unix))]
-            signal_child_group(child, 0);
-        } else if interrupted_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
-            #[cfg(unix)]
-            signal_child_group(child, libc::SIGKILL);
-            #[cfg(not(unix))]
-            signal_child_group(child, 0);
-        }
-        let delay_ms = if polls < 100 { 10 } else { 100 };
-        std::thread::sleep(Duration::from_millis(delay_ms));
-        polls += 1;
-    }
-}
+pub use session::{
+    install_interrupt_handler, log_session_ended, log_session_started, log_temp_secrets_removed,
+    stdio_is_terminal, wait_for_child, WaitMode,
+};
 
 fn format_size_limit(limit: u64) -> String {
     if limit.is_multiple_of(1024 * 1024) {
@@ -261,7 +205,7 @@ impl Drop for ShredOnDropDir {
     }
 }
 
-// just checking if the key is valid or not
+/// Returns true if the key is a valid environment variable name.
 pub fn is_valid_env_key(key: &str) -> bool {
     let mut chars = key.chars();
     match chars.next() {

@@ -1,8 +1,9 @@
 use crate::cli::OverrideArgs;
 use crate::utils::vault::DecryptedValue;
 use crate::utils::{
-    install_interrupt_handler, resolve, strip_envseal_env, vault::Vault, wait_for_child,
-    ShredOnDrop,
+    install_interrupt_handler, log_session_ended, log_session_started, log_temp_secrets_removed,
+    resolve, stdio_is_terminal, strip_envseal_env, vault::Vault, wait_for_child, ShredOnDrop,
+    WaitMode,
 };
 use anyhow::{Context, Result};
 use std::io::Write;
@@ -61,7 +62,7 @@ pub fn cmd_run(
     for (key, dec_val) in env_vars {
         match dec_val {
             DecryptedValue::Text(val) => {
-                child.env(key, val.as_str()); // Normal insertion
+                child.env(key, val.as_str());
             }
             DecryptedValue::File {
                 env_name,
@@ -99,14 +100,15 @@ pub fn cmd_run(
                     .context("Failed to write decrypted file content to temporary secret file")?;
                 temp.flush()?;
 
-                child.env(env_name, temp.path()); // Path insertion
+                child.env(env_name, temp.path());
                 active_temp_files.push(ShredOnDrop(temp));
             }
         }
     }
 
+    let interactive = stdio_is_terminal();
     #[cfg(unix)]
-    {
+    if !interactive {
         use std::os::unix::process::CommandExt;
         child.process_group(0);
     }
@@ -114,10 +116,17 @@ pub fn cmd_run(
     let mut child = child
         .spawn()
         .with_context(|| format!("Failed to execute command '{}'", command[0]))?;
-    let status = wait_for_child(&mut child)
-        .with_context(|| format!("Failed to execute command '{}'", command[0]))?;
-
+    log_session_started(child.id(), !interactive);
+    let mode = if interactive {
+        WaitMode::Shared
+    } else {
+        WaitMode::ManagedGroup
+    };
+    let status = wait_for_child(&mut child, mode);
+    log_session_ended();
     drop(active_temp_files);
+    log_temp_secrets_removed();
+    let status = status.with_context(|| format!("Failed to execute command '{}'", command[0]))?;
 
     #[cfg(unix)]
     let exit_code = {
