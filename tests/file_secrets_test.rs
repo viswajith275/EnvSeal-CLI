@@ -696,10 +696,21 @@ fn test_file_secret_edit_collision_prevention() {
         .success();
 
     // 1. Reject a text key that collides with a file secret id.
-    let editor1 = harness.local_dir.join("editor1.sh");
+    let editor1 = harness.local_dir.join(if cfg!(windows) {
+        "editor1.cmd"
+    } else {
+        "editor1.sh"
+    });
+    #[cfg(unix)]
     fs::write(
         &editor1,
         "#!/bin/sh\necho \"CERT_KEY=colliding_text\" >> \"$1\"\n",
+    )
+    .unwrap();
+    #[cfg(windows)]
+    fs::write(
+        &editor1,
+        "@echo off\r\necho CERT_KEY=colliding_text>> \"%~1\"\r\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -707,10 +718,15 @@ fn test_file_secret_edit_collision_prevention() {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&editor1, fs::Permissions::from_mode(0o755));
     }
+    let editor1_command = if cfg!(windows) {
+        format!("cmd.exe /c \"{}\"", editor1.display())
+    } else {
+        editor1.to_string_lossy().into_owned()
+    };
 
     harness
         .cmd()
-        .env("EDITOR", editor1.to_str().unwrap())
+        .env("EDITOR", editor1_command)
         .arg("edit")
         .assert()
         .failure()
@@ -719,10 +735,21 @@ fn test_file_secret_edit_collision_prevention() {
         ));
 
     // 2. Reject a text key that collides with the file env var.
-    let editor2 = harness.local_dir.join("editor2.sh");
+    let editor2 = harness.local_dir.join(if cfg!(windows) {
+        "editor2.cmd"
+    } else {
+        "editor2.sh"
+    });
+    #[cfg(unix)]
     fs::write(
         &editor2,
         "#!/bin/sh\necho \"CERT_PATH=colliding_text\" >> \"$1\"\n",
+    )
+    .unwrap();
+    #[cfg(windows)]
+    fs::write(
+        &editor2,
+        "@echo off\r\necho CERT_PATH=colliding_text>> \"%~1\"\r\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -730,10 +757,15 @@ fn test_file_secret_edit_collision_prevention() {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&editor2, fs::Permissions::from_mode(0o755));
     }
+    let editor2_command = if cfg!(windows) {
+        format!("cmd.exe /c \"{}\"", editor2.display())
+    } else {
+        editor2.to_string_lossy().into_owned()
+    };
 
     harness
         .cmd()
-        .env("EDITOR", editor2.to_str().unwrap())
+        .env("EDITOR", editor2_command)
         .arg("edit")
         .assert()
         .failure()
