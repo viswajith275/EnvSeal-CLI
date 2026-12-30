@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::io;
 use std::io::IsTerminal;
 use std::process::{Child, ExitStatus};
@@ -206,14 +208,28 @@ fn reap_child(child: &mut Child) -> io::Result<ExitStatus> {
     }
 }
 
+// Returns (is_live, pgrp) from a Linux /proc/<pid>/stat line.
+#[cfg(any(target_os = "linux", test))]
+fn proc_stat_live_pgrp(stat: &str) -> Option<(bool, i32)> {
+    let (_, fields) = stat.rsplit_once(')')?;
+    let mut fields = fields.split_whitespace();
+    let state = fields.next()?;
+    let _ppid = fields.next()?;
+    let group = fields.next()?.parse::<i32>().ok()?;
+    // Zombies are dead; a non-reaping PID 1 may leave them in the group.
+    let live = !matches!(state, "Z" | "X" | "x");
+    Some((live, group))
+}
+
 #[cfg(target_os = "linux")]
-fn group_has_live_members(pgid: libc::pid_t) -> io::Result<bool> {
+fn group_member_pids(pgid: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
+    let mut members = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let Ok(entry) = entry else { continue };
         let Some(pid) = entry
             .file_name()
             .to_str()
-            .and_then(|name| name.parse::<i32>().ok())
+            .and_then(|name| name.parse::<libc::pid_t>().ok())
         else {
             continue;
         };
@@ -221,21 +237,20 @@ fn group_has_live_members(pgid: libc::pid_t) -> io::Result<bool> {
             Ok(stat) => stat,
             Err(_) => continue,
         };
-        let Some((_, fields)) = stat.rsplit_once(')') else {
+        let Some((live, group)) = proc_stat_live_pgrp(&stat) else {
             continue;
         };
-        let mut fields = fields.split_whitespace();
-        let state = fields.next();
-        let _ppid = fields.next();
-        let group = fields.next().and_then(|field| field.parse::<i32>().ok());
-        // Skip the unreaped primary child, whose PID pins the PGID, and zombies
-        // that a non-reaping PID 1 may leave behind.
-        let zombie = matches!(state, Some("Z") | Some("X") | Some("x"));
-        if !zombie && pid != pgid && group == Some(pgid) {
-            return Ok(true);
+        if live && group == pgid as i32 {
+            members.push(pid);
         }
     }
-    Ok(false)
+    Ok(members)
+}
+
+#[cfg(target_os = "linux")]
+fn group_has_live_members(pgid: libc::pid_t) -> io::Result<bool> {
+    // The unreaped primary child is excluded because its PID pins the PGID.
+    Ok(group_member_pids(pgid)?.into_iter().any(|pid| pid != pgid))
 }
 
 #[cfg(target_os = "macos")]
@@ -251,36 +266,90 @@ mod macos {
         ) -> libc::c_int;
     }
 
+    pub(super) fn group_member_pids(pgid: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
+        let mut capacity = 1024usize;
+        loop {
+            let mut pids = vec![0 as libc::pid_t; capacity];
+            let count = unsafe {
+                proc_listpgrppids(
+                    pgid,
+                    pids.as_mut_ptr().cast(),
+                    std::mem::size_of_val(pids.as_slice()) as libc::c_int,
+                )
+            };
+            if count < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Returns the number of PIDs written (capped at capacity), so a full
+            // buffer means the group may be larger and we retry with more space.
+            let count = count as usize;
+            if count < capacity || capacity >= 65_536 {
+                pids.truncate(count.min(capacity));
+                pids.retain(|&pid| pid > 0);
+                return Ok(pids);
+            }
+            capacity *= 2;
+        }
+    }
+
     pub(super) fn group_has_live_members(pgid: libc::pid_t) -> io::Result<bool> {
-        let mut pids = [0 as libc::pid_t; 1024];
-        let count = unsafe {
-            proc_listpgrppids(
-                pgid,
-                pids.as_mut_ptr().cast(),
-                std::mem::size_of_val(&pids) as libc::c_int,
-            )
-        };
-        if count < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let count = count as usize;
-        if count >= pids.len() {
-            return Ok(true);
-        }
-        Ok(pids[..count].iter().any(|&pid| pid > 0 && pid != pgid))
+        Ok(group_member_pids(pgid)?.into_iter().any(|pid| pid != pgid))
     }
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn group_has_live_members(pgid: libc::pid_t) -> io::Result<bool> {
+fn group_member_pids(_pgid: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
     // Other Unix targets lack portable group enumeration and kill(0) counts the
     // unreaped primary child, so treat the group as empty once the primary exits.
-    let _ = pgid;
-    Ok(false)
+    Ok(Vec::new())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn group_has_live_members(pgid: libc::pid_t) -> io::Result<bool> {
+    Ok(group_member_pids(pgid)?.into_iter().any(|pid| pid != pgid))
 }
 
 #[cfg(target_os = "macos")]
-use macos::group_has_live_members;
+use macos::{group_has_live_members, group_member_pids};
+
+#[cfg(unix)]
+pub fn snapshot_process_group() -> Option<HashSet<libc::pid_t>> {
+    let pgid = unsafe { libc::getpgrp() };
+    group_member_pids(pgid)
+        .ok()
+        .map(|pids| pids.into_iter().collect())
+}
+
+#[cfg(unix)]
+fn kill_new_group_members_in(pgid: libc::pid_t, baseline: &HashSet<libc::pid_t>) {
+    let self_pid = std::process::id() as libc::pid_t;
+    let mut attempted = HashSet::new();
+    for _ in 0..32 {
+        let Ok(pids) = group_member_pids(pgid) else {
+            return;
+        };
+        let new_pids: Vec<_> = pids
+            .into_iter()
+            .filter(|&pid| {
+                pid > 0 && pid != self_pid && !baseline.contains(&pid) && attempted.insert(pid)
+            })
+            .collect();
+        if new_pids.is_empty() {
+            return;
+        }
+        for pid in new_pids {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Kills processes that joined the current process group after the baseline snapshot.
+#[cfg(unix)]
+pub fn kill_new_process_group_members(baseline: &HashSet<libc::pid_t>) {
+    kill_new_group_members_in(unsafe { libc::getpgrp() }, baseline);
+}
 
 #[cfg(unix)]
 fn wait_shared(child: &mut Child) -> io::Result<ExitStatus> {
@@ -407,5 +476,84 @@ pub fn wait_for_child(child: &mut Child, mode: WaitMode) -> io::Result<ExitStatu
     {
         let _ = mode;
         wait_shared(child)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_proc_stat_parser_ignores_zombies() {
+        let live = "123 (worker ) name) S 1 456 789 0 -1";
+        assert_eq!(super::proc_stat_live_pgrp(live), Some((true, 456)));
+        for state in ["Z", "X", "x"] {
+            let dead = format!("123 (worker) {state} 1 456 789 0 -1");
+            assert_eq!(super::proc_stat_live_pgrp(&dead), Some((false, 456)));
+        }
+        assert_eq!(super::proc_stat_live_pgrp("not a stat line"), None);
+        assert_eq!(super::proc_stat_live_pgrp("123 (worker) S"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_kill_new_group_members_preserves_baseline() {
+        use std::collections::HashSet;
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("pids");
+        let script = format!(
+            "sleep 30 & p1=$!; sleep 30 & p2=$!; printf '%s %s' \"$p1\" \"$p2\" > '{}'; wait \"$p1\"; wait \"$p2\"; exec sleep 30",
+            marker.display()
+        );
+        let mut child = Command::new("sh")
+            .args(["-c", &script])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if std::fs::metadata(&marker).is_ok_and(|meta| meta.len() > 0) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "helper PIDs were not written");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pids: Vec<libc::pid_t> = std::fs::read_to_string(&marker)
+            .unwrap()
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 2);
+        let pgid = child.id() as libc::pid_t;
+        let baseline: HashSet<libc::pid_t> = HashSet::from([pgid]);
+
+        super::kill_new_group_members_in(pgid, &baseline);
+
+        for pid in &pids {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut gone = false;
+            while Instant::now() < deadline {
+                if unsafe { libc::kill(*pid, 0) } != 0 {
+                    gone = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !gone {
+                unsafe {
+                    libc::kill(*pid, libc::SIGKILL);
+                }
+            }
+            assert!(gone, "new group member {pid} survived cleanup");
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "protected baseline process was killed"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

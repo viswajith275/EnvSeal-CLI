@@ -1,6 +1,5 @@
 use age::secrecy::ExposeSecret;
 use anyhow::{anyhow, Context, Result};
-use directories::ProjectDirs;
 use ed25519_dalek::SigningKey;
 use std::fs;
 use std::io::{Read, Write};
@@ -11,12 +10,17 @@ use super::crypto::KEY_LEN;
 use super::{read_file_string_limited, MAX_IDENTITY_FILE_SIZE};
 
 fn home_dir() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Ok(override_home) = std::env::var("ENVSEAL_TEST_HOME") {
+        if !override_home.is_empty() {
+            return Some(PathBuf::from(override_home));
+        }
+    }
     directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
 }
 
 fn envseal_identity_path() -> Option<PathBuf> {
-    ProjectDirs::from("dev", "envseal", "envseal")
-        .map(|dirs| dirs.config_dir().join("identity.txt"))
+    super::config_dir().ok().map(|dir| dir.join("identity.txt"))
 }
 
 /// Returns the default recipient key, creating an identity when needed.

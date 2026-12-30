@@ -262,7 +262,14 @@ pub fn sync_repo_git_conf(init_git: bool) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755));
+            fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).with_context(
+                || {
+                    format!(
+                        "Failed to make pre-commit hook executable at '{}'",
+                        hook_path.display()
+                    )
+                },
+            )?;
         }
         eprintln!(
             "[git] installed pre-commit secret shield in '{}'",

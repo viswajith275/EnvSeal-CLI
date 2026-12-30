@@ -1480,6 +1480,44 @@ export EXPORTED_VAR='exported value'
         assert_eq!(fs::read(&victim).unwrap(), b"preserve");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_shred_on_drop_dir_recurses_without_following_symlinks() {
+        use envseal::utils::ShredOnDropDir;
+
+        let parent = tempdir().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("envseal-shred-")
+            .tempdir_in(parent.path())
+            .unwrap();
+        let root_path = root.path().to_path_buf();
+        let nested_dir = root.path().join("nested").join("deeper");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let nested_file = nested_dir.join("secrets.env");
+        let secret = b"nested-secret-value";
+        fs::write(&nested_file, secret).unwrap();
+
+        let hardlink = parent.path().join("shred-check.txt");
+        fs::hard_link(&nested_file, &hardlink).unwrap();
+
+        let victim = parent.path().join("victim.txt");
+        fs::write(&victim, b"preserve").unwrap();
+        std::os::unix::fs::symlink(&victim, root.path().join("link")).unwrap();
+        std::os::unix::fs::symlink(parent.path(), root.path().join("dir-link")).unwrap();
+
+        drop(ShredOnDropDir(root));
+        assert!(!root_path.exists());
+        assert_eq!(fs::read(&hardlink).unwrap(), vec![0; secret.len()]);
+        assert_eq!(fs::read(&victim).unwrap(), b"preserve");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_load_from_file_rejects_non_regular_vault() {
+        let err = Vault::load_from_file(&PathBuf::from("/dev/null")).unwrap_err();
+        assert!(format!("{err:#}").contains("not a regular file"));
+    }
+
     #[test]
     fn test_limited_read_rejects_oversized_input() {
         let mut input = std::io::Cursor::new(vec![b'a'; 17]);

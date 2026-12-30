@@ -65,10 +65,13 @@ impl FileTestHarness {
         cmd.current_dir(&self.local_dir);
         cmd.env_remove("ENVSEAL_TEST_PATH");
         cmd.env_remove("ENVSEAL_TOKEN");
+        cmd.env_remove("ENVSEAL_IDENTITY_FILE");
         cmd.env_remove("ENVSEAL_SESSION_LOG");
         cmd.env_remove("VISUAL");
         cmd.env_remove("EDITOR");
         cmd.env("ENVSEAL_IDENTITY", &self.identity_sec);
+        cmd.env("ENVSEAL_TEST_CONFIG_DIR", &self.config_dir);
+        cmd.env("ENVSEAL_TEST_HOME", &self.config_dir);
         cmd.env("XDG_CONFIG_HOME", &self.config_dir);
         cmd.env("HOME", &self.config_dir);
         cmd.env("USERPROFILE", &self.config_dir);
@@ -346,6 +349,18 @@ fn test_file_secret_load_skips_file_secret() {
         ));
 }
 
+#[cfg(unix)]
+#[test]
+fn test_set_file_rejects_non_regular_input() {
+    let harness = FileTestHarness::new();
+    harness
+        .cmd()
+        .args(["set", "DEVICE_SECRET", "--file", "/dev/null"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not a regular file"));
+}
+
 #[test]
 fn test_file_secret_validation_rules() {
     let harness = FileTestHarness::new();
@@ -598,6 +613,38 @@ fn test_file_secret_zstd_compression_roundtrip() {
         .success();
 
     assert_eq!(fs::read(&extracted_incomp).unwrap(), incompressible);
+
+    // A raw payload (including a zstd archive) must round-trip byte-for-byte
+    // even when it starts with the zstd magic header.
+    let nested_archive = zstd::encode_all(b"nested archive payload".as_slice(), 3).unwrap();
+    assert!(nested_archive.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]));
+    let archive_path = harness.local_dir.join("archive.zst");
+    fs::write(&archive_path, &nested_archive).unwrap();
+
+    harness
+        .cmd()
+        .args([
+            "set",
+            "ARCHIVE_FILE",
+            "--file",
+            archive_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let extracted_archive = harness.local_dir.join("extracted_archive.zst");
+    harness
+        .cmd()
+        .args([
+            "get",
+            "ARCHIVE_FILE",
+            "-o",
+            extracted_archive.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(fs::read(&extracted_archive).unwrap(), nested_archive);
 }
 
 #[test]
@@ -919,10 +966,13 @@ fn raw_envseal_cmd(
     cmd.current_dir(&harness.local_dir)
         .env_remove("ENVSEAL_TEST_PATH")
         .env_remove("ENVSEAL_TOKEN")
+        .env_remove("ENVSEAL_IDENTITY_FILE")
         .env_remove("ENVSEAL_SESSION_LOG")
         .env_remove("VISUAL")
         .env_remove("EDITOR")
         .env("ENVSEAL_IDENTITY", &harness.identity_sec)
+        .env("ENVSEAL_TEST_CONFIG_DIR", &harness.config_dir)
+        .env("ENVSEAL_TEST_HOME", &harness.config_dir)
         .env("XDG_CONFIG_HOME", &harness.config_dir)
         .env("HOME", &harness.config_dir)
         .env("USERPROFILE", &harness.config_dir)
@@ -2174,6 +2224,82 @@ fn test_edit_does_not_wait_for_background_helper() {
             }
         }
         assert!(gone, "background editor helper {pid} survived edit cleanup");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_interactive_edit_kills_background_helper_in_process_group() {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let harness = FileTestHarness::new();
+    harness
+        .cmd()
+        .args(["set", "PLAIN_KEY"])
+        .write_stdin("value")
+        .assert()
+        .success();
+
+    let temp_marker = harness.local_dir.join("interactive_temp.txt");
+    let helper_pid = harness.local_dir.join("interactive_helper_pid.txt");
+    let editor = harness.local_dir.join("interactive_editor.sh");
+    write_test_script(
+        &editor,
+        &format!(
+            "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\nsh -c 'sleep 30 & printf \"%s %s\" \"$$\" \"$!\" > \"{}\"; wait' &\nwhile [ ! -s '{}' ]; do sleep 0.02; done\nexit 0\n",
+            temp_marker.display(),
+            helper_pid.display(),
+            helper_pid.display()
+        ),
+    );
+
+    let (master, slave) = unsafe {
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(master >= 0, "posix_openpt failed");
+        assert_eq!(libc::grantpt(master), 0);
+        assert_eq!(libc::unlockpt(master), 0);
+        let name = libc::ptsname(master);
+        assert!(!name.is_null(), "ptsname failed");
+        let slave_path = std::ffi::CStr::from_ptr(name).to_str().unwrap();
+        let slave = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(slave_path)
+            .unwrap();
+        (File::from_raw_fd(master), slave)
+    };
+
+    let mut cmd = raw_envseal_cmd(&harness, &["edit"], &[("EDITOR", editor.to_str().unwrap())]);
+    cmd.process_group(0)
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    let mut child = cmd.spawn().expect("failed to spawn envseal");
+
+    let status = wait_child_timeout(&mut child, Duration::from_secs(5))
+        .expect("interactive edit waited for a background editor helper");
+    drop(master);
+    assert!(status.success());
+
+    let temp_path = fs::read_to_string(&temp_marker).unwrap();
+    assert!(
+        !Path::new(&temp_path).exists(),
+        "interactive edit temp file leaked: {temp_path}"
+    );
+    let pids: Vec<libc::pid_t> = fs::read_to_string(&helper_pid)
+        .unwrap()
+        .split_whitespace()
+        .map(|pid| pid.parse().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 2, "expected helper and nested helper pids");
+    for pid in pids {
+        assert!(
+            wait_for_pid_gone(pid, Duration::from_secs(2)),
+            "interactive editor helper {pid} survived edit cleanup"
+        );
     }
 }
 

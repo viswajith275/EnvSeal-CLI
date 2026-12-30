@@ -17,6 +17,19 @@ use zeroize::Zeroizing;
 
 pub const MAX_IDENTITY_FILE_SIZE: u64 = 1024 * 1024; // 1 MB
 
+/// Resolves the OS config directory, with a test-only override so tests stay isolated on Windows.
+pub fn config_dir() -> Result<std::path::PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Ok(override_dir) = std::env::var("ENVSEAL_TEST_CONFIG_DIR") {
+        if !override_dir.is_empty() {
+            return Ok(std::path::PathBuf::from(override_dir));
+        }
+    }
+    directories::ProjectDirs::from("dev", "envseal", "envseal")
+        .map(|dirs| dirs.config_dir().to_path_buf())
+        .ok_or_else(|| anyhow::anyhow!("Could not determine OS config directory"))
+}
+
 // Credentials that must never reach a child process, editor, or helper command.
 const SENSITIVE_ENV_VARS: [&str; 3] =
     ["ENVSEAL_IDENTITY", "ENVSEAL_IDENTITY_FILE", "ENVSEAL_TOKEN"];
@@ -62,7 +75,7 @@ pub use session::{
 fn format_size_limit(limit: u64) -> String {
     if limit.is_multiple_of(1024 * 1024) {
         format!("{} MB", limit / (1024 * 1024))
-    } else if limit % 1024 == 0 {
+    } else if limit.is_multiple_of(1024) {
         format!("{} KB", limit / 1024)
     } else {
         format!("{limit} bytes")
@@ -155,7 +168,14 @@ pub fn read_string_limited<R: Read>(reader: R, limit: u64, label: &str) -> Resul
     Ok(String::from_utf8(bytes)?)
 }
 
+fn warn_shred_failure() {
+    eprintln!("[envseal] warning: failed to overwrite a temporary secret file");
+}
+
 fn shred_file(path: &Path) {
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()) {
+        return;
+    }
     let mut options = OpenOptions::new();
     options.write(true);
     #[cfg(unix)]
@@ -163,21 +183,46 @@ fn shred_file(path: &Path) {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    if let Ok(mut f) = options.open(path) {
-        if let Ok(meta) = f.metadata() {
-            if meta.is_file() {
-                let zeroes = [0u8; 64 * 1024];
-                let mut remaining = meta.len();
-                while remaining > 0 {
-                    let chunk = remaining.min(zeroes.len() as u64) as usize;
-                    if f.write_all(&zeroes[..chunk]).is_err() {
-                        break;
-                    }
-                    remaining -= chunk as u64;
-                }
-                let _ = f.sync_all();
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            warn_shred_failure();
+            return;
+        }
+    };
+    let Ok(meta) = file.metadata() else {
+        warn_shred_failure();
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    let zeroes = [0u8; 64 * 1024];
+    let mut remaining = meta.len();
+    while remaining > 0 {
+        let chunk = remaining.min(zeroes.len() as u64) as usize;
+        if file.write_all(&zeroes[..chunk]).is_err() {
+            warn_shred_failure();
+            return;
+        }
+        remaining -= chunk as u64;
+    }
+    let _ = file.sync_all();
+}
+
+fn shred_path(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                shred_path(&entry.path());
             }
         }
+    } else if meta.file_type().is_file() {
+        shred_file(path);
     }
 }
 
@@ -194,14 +239,7 @@ pub struct ShredOnDropDir(pub TempDir);
 
 impl Drop for ShredOnDropDir {
     fn drop(&mut self) {
-        if let Ok(entries) = fs::read_dir(self.0.path()) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-                    shred_file(&path);
-                }
-            }
-        }
+        shred_path(self.0.path());
     }
 }
 

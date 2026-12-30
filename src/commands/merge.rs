@@ -2,7 +2,7 @@ use crate::cli::MergeStrategy;
 use crate::utils::vault::{
     DecryptedValue, Vault, BASE_TAG, LOCAL_GROUP_NAME, MAX_TOTAL_DECRYPTED_SIZE, MAX_VAULT_SIZE,
 };
-use crate::utils::{crypto, read_bytes_limited, strip_envseal_env};
+use crate::utils::{crypto, open_regular_read, read_bytes_limited, strip_envseal_env};
 use anyhow::{anyhow, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -71,7 +71,7 @@ enum GroupAction {
 }
 
 fn read_vault_file(path: &Path) -> Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
+    let file = open_regular_read(path)?;
     read_bytes_limited(file, MAX_VAULT_SIZE, "Vault file")
 }
 
@@ -400,7 +400,8 @@ pub fn cmd_merge(
 
     result_vault.validate_bindings()?;
     result_vault.seal_integrity(&result_keys.signing_key)?;
-    result_vault.save()?;
+    // Git passes an ephemeral %A path, so avoid leaving a persistent .lock sidecar next to it.
+    result_vault.save_unlocked()?;
 
     eprintln!(
         "[envseal] Successfully merged and resealed vault at '{}'",

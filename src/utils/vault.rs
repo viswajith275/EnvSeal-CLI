@@ -1,7 +1,6 @@
 use super::token::{TokenKeyMaterial, TokenManager, TokenPayload};
-use super::{crypto, envelope};
+use super::{crypto, envelope, open_regular_read};
 use anyhow::{anyhow, Context, Result};
-use directories::ProjectDirs;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -297,6 +296,13 @@ fn validate_scope_bindings(
     Ok(())
 }
 
+pub fn validate_text_value(value: &str) -> Result<()> {
+    if value.contains('\0') {
+        anyhow::bail!("Text secret values cannot contain NUL bytes");
+    }
+    Ok(())
+}
+
 impl Entry {
     pub fn decrypt(&self, entry_key: &[u8; crypto::KEY_LEN]) -> Result<DecryptedValue> {
         let mut pt_bytes =
@@ -368,9 +374,7 @@ fn trust_store_path() -> Result<PathBuf> {
     if let Ok(override_path) = env::var("ENVSEAL_TEST_TRUST_STORE") {
         return Ok(PathBuf::from(override_path));
     }
-    let dirs = ProjectDirs::from("dev", "envseal", "envseal")
-        .ok_or_else(|| anyhow!("Could not determine OS config directory"))?;
-    Ok(dirs.config_dir().join("trusted_vaults.toml"))
+    Ok(super::config_dir()?.join("trusted_vaults.toml"))
 }
 
 fn vault_trust_key(path: &Path) -> String {
@@ -697,9 +701,7 @@ impl Vault {
                 );
             }
         }
-        let dirs = ProjectDirs::from("dev", "envseal", "envseal")
-            .ok_or_else(|| anyhow!("Could not determine OS config directory"))?;
-        Ok(dirs.config_dir().join("seal-encrypted.toml"))
+        Ok(super::config_dir()?.join("seal-encrypted.toml"))
     }
 
     pub fn is_local(&self) -> bool {
@@ -788,7 +790,7 @@ impl Vault {
     }
 
     fn read_vault(path: &Path) -> Result<Self> {
-        let file = File::open(path)
+        let file = open_regular_read(path)
             .with_context(|| format!("Failed to open vault at '{}'", path.display()))?;
         let mut data = String::new();
         file.take(MAX_VAULT_SIZE + 1)
@@ -812,7 +814,7 @@ impl Vault {
         if !path.exists() {
             anyhow::bail!("Vault file does not exist: {}", path.display());
         }
-        let file = File::open(path)
+        let file = open_regular_read(path)
             .with_context(|| format!("Failed to open vault at '{}'", path.display()))?;
         let mut data = String::new();
         file.take(MAX_VAULT_SIZE + 1)
@@ -842,7 +844,8 @@ impl Vault {
         result
     }
 
-    /// Writes the vault while the caller already holds the exclusive lock from `load_for_update`.
+    /// Writes the vault atomically without creating a lock sidecar.
+    /// Callers must serialize writes to the same path (or use an ephemeral one).
     pub fn save_unlocked(&self) -> Result<()> {
         let path = self.file_path.as_ref().context("Vault path not defined")?;
 
@@ -929,9 +932,24 @@ impl Vault {
             );
         }
         if let Some(existing_group) = self.entries.get(group) {
-            self.link_index.remove(&existing_group.link);
+            if self
+                .link_index
+                .get(&existing_group.link)
+                .is_some_and(|linked| linked == group)
+            {
+                self.link_index.remove(&existing_group.link);
+            }
         }
         let cur_dir = env::current_dir()?;
+        if let Some(previous_group) = self.link_index.get(&cur_dir).cloned() {
+            if previous_group != group {
+                if let Some(previous) = self.entries.get_mut(&previous_group) {
+                    if previous.link == cur_dir {
+                        previous.link.clear();
+                    }
+                }
+            }
+        }
         let group_entry = self.entries.entry(group.to_string()).or_default();
         group_entry.link = cur_dir.clone();
         self.link_index.insert(cur_dir, group.to_string());
@@ -988,7 +1006,9 @@ impl Vault {
         let group_entry = self.entries.entry(group_name.clone()).or_default();
 
         let compressed = Zeroizing::new(zstd::stream::encode_all(data, 3)?);
-        let stored_bytes = if compressed.len() < data.len() {
+        // Raw bytes starting with ZSTD_MAGIC would be mistaken for compressed data.
+        let starts_with_zstd_magic = data.starts_with(&ZSTD_MAGIC);
+        let stored_bytes = if compressed.len() < data.len() || starts_with_zstd_magic {
             compressed
         } else {
             Zeroizing::new(data.to_vec())
@@ -1039,6 +1059,7 @@ impl Vault {
         name: &str,
         value: &str,
     ) -> Result<()> {
+        validate_text_value(value)?;
         let group_name = self.resolve_group_name(group)?;
         let active_tag = tag.unwrap_or(BASE_TAG);
         let bindings = self.scope_bindings(&group_name, active_tag);
@@ -1134,6 +1155,7 @@ impl Vault {
         };
 
         for (name, value) in entries {
+            validate_text_value(value)?;
             if file_bindings.contains_key(name) {
                 anyhow::bail!(
                     "'{name}' is currently a file secret, Use 'envseal remove' to delete it before setting it as a text secret"
@@ -1210,10 +1232,24 @@ impl Vault {
             }
         }
 
+        let file = open_regular_read(path)
+            .with_context(|| format!("Failed to open file secret '{}'", path.display()))?;
+        #[cfg(unix)]
+        let file_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            file.metadata().ok().map(|m| {
+                if m.permissions().mode() & 0o111 != 0 {
+                    0o700
+                } else {
+                    0o600
+                }
+            })
+        };
+        #[cfg(not(unix))]
+        let file_mode = None;
+
         let mut original = Zeroizing::new(Vec::new());
-        File::open(path)
-            .with_context(|| format!("Failed to open file secret '{}'", path.display()))?
-            .take(MAX_SECRET_FILE_SIZE + 1)
+        file.take(MAX_SECRET_FILE_SIZE + 1)
             .read_to_end(&mut original)
             .with_context(|| format!("Failed to read file secret '{}'", path.display()))?;
 
@@ -1225,20 +1261,6 @@ impl Vault {
         }
 
         let file_name = path.file_name().map(|n| n.to_string_lossy().to_string());
-
-        #[cfg(unix)]
-        let file_mode = {
-            use std::os::unix::fs::PermissionsExt;
-            fs::metadata(path).ok().map(|m| {
-                if m.permissions().mode() & 0o111 != 0 {
-                    0o700
-                } else {
-                    0o600
-                }
-            })
-        };
-        #[cfg(not(unix))]
-        let file_mode = None;
 
         self.set_file_entry_raw(
             keys,
@@ -1298,7 +1320,13 @@ impl Vault {
                 .entries
                 .remove(&group_name)
                 .ok_or_else(|| anyhow!("No group named '{group_name}'"))?;
-            self.link_index.remove(&removed_group.link);
+            if self
+                .link_index
+                .get(&removed_group.link)
+                .is_some_and(|linked| linked == &group_name)
+            {
+                self.link_index.remove(&removed_group.link);
+            }
             self.seal_integrity(signing_key)?;
             return Ok(());
         }

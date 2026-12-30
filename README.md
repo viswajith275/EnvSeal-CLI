@@ -172,7 +172,7 @@ envseal edit --tag staging
 # Edit a specific group in the global vault
 envseal edit --group myapp
 ```
-The `edit` command decrypts the selected secrets into a temporary file, opens it in your default editor, and writes only the net changes back into the encrypted vault. The temporary file is overwritten with zeros and deleted on exit. This is ideal for bulk updates or when you prefer a native editor over repeated `set`/`rm` commands.
+The `edit` command decrypts the selected secrets into a temporary file, opens it in your default editor, and writes only the net changes back into the encrypted vault. The temporary directory is overwritten with zeros (including nested editor swap/backup files) and deleted on exit. In non-terminal mode on Unix, EnvSeal kills leftover editor helpers after the editor exits. In an interactive terminal, EnvSeal shares the shell foreground process group; on Linux and macOS it kills helpers that joined that group while the editor was running, but helpers that detach into a new session or process group may survive. On Windows and other Unix platforms where process-group enumeration is unavailable, helper cleanup is best-effort. As with `run`, `SIGKILL` or a crash prevents cleanup. This is ideal for bulk updates or when you prefer a native editor over repeated `set`/`rm` commands.
 
 **A certificate that never touches a shared folder:**
 ```
@@ -320,7 +320,7 @@ envseal run --with-global --global-group shared-aws --global-tag prod -- ./deplo
 
 ### Interactive editor
 
-Bulk-edit secrets using your familiar `$EDITOR` instead of repeated `set`/`rm` commands. EnvSeal decrypts the selected secrets into a temporary file, opens it in your preferred editor (`$EDITOR` / `$VISUAL`, falling back to `nano` on Unix or `notepad` on Windows), and writes only the net changes back into the vault. The temp file is overwritten with zeros and deleted on exit. When not attached to a terminal, EnvSeal kills leftover editor helper processes in the editor's process group without waiting for them; in an interactive terminal the editor shares the shell's foreground job control group.
+Bulk-edit secrets using your familiar `$EDITOR` instead of repeated `set`/`rm` commands. EnvSeal decrypts the selected secrets into a temporary file, opens it in your preferred editor (`$EDITOR` / `$VISUAL`, falling back to `nano` on Unix or `notepad` on Windows), and writes only the net changes back into the vault. The temp directory is overwritten with zeros (including nested editor swap/backup files) and deleted on exit. When not attached to a terminal, EnvSeal kills leftover editor helper processes in the editor's process group without waiting for them; in an interactive terminal the editor shares the shell's foreground job control group, and helpers that join that group are killed after the editor exits (helpers that detach may survive). `SIGKILL` or a crash prevents cleanup.
 
 ```bash
 # Edit base secrets for the current/linked group
@@ -339,7 +339,7 @@ File secrets appear read-only in that buffer, so a casual text edit can't corrup
 
 - **In-memory decryption for text, overwritten temp files for files** — text secrets are decrypted in memory and injected into the child process you launch with `envseal run`. File secrets are written to a private temp file, then overwritten and deleted when that process exits. When the process ends, no plaintext file is left behind.
 - **Sealed files, not just strings** — `envseal set TLS_CERT --file ./certs/server.pem --env-var TLS_CERT_PATH` seals any file up to 10 MB: certificates, service-account JSON, `.p12` keystores, SSH keys, kubeconfigs. At runtime, `run` decrypts it to a private `0600` temp path (`0700` if the source was executable), preserves the extension, and overwrites/deletes it on exit. `get KEY -o PATH` writes it back out — new files get the same mode, while overwriting an existing path keeps that file's current permissions. Piped stdout gets the raw bytes.
-- **Compression that earns its keep** — file contents are zstd-compressed only when that makes them smaller, so text-like configs shrink and incompressible binaries are stored as-is.
+- **Compression that earns its keep** — file contents are zstd-compressed when that makes them smaller, so text-like configs shrink and incompressible binaries are stored as-is; files that already start with zstd's magic header are always framed so they round-trip byte-for-byte.
 - **File-aware tooling** — in an interactive terminal, `list` marks file entries as `[file -> $ENV_VAR]`; `edit` shows them read-only; `export` and `load` are text-only and skip them. Use `run` or `get -o` for files.
 - **Shell loading** — `envseal load` prints export statements so you can `eval "$(envseal load)"` when you intentionally want secrets in your interactive shell.
 - **Easy migration** — `envseal import` brings an existing `.env` into the vault; `envseal export` writes selected keys back out with strict `0600` permissions.
@@ -404,6 +404,10 @@ Most encryption tools hide their limits in the fine print. We put them on the RE
 
 - **`envseal rotate` protects the future, not the past.**
   Rotating generates a fresh encryption key and re-encrypts the *current* state of the vault. But it doesn't retroactively re-encrypt old Git commits. Those historical `.envseal` snapshots stay in your Git history, encrypted under the *old* key. If a leaked token ever let someone extract the underlying derived key material, they could, in theory, still use it to decrypt those old commits. The only thing that actually neutralizes a leaked secret is changing the secret itself. **If a token or key leaks, rotate the vault *and* go rotate the actual API keys or database passwords at the source.** `envseal rotate` is a good first move, not an undo button.
+
+- **Secrets are readable while a command runs.** Text secrets are passed to child processes in their environment (visible to same-user processes via `/proc/<pid>/environ` on Linux and similar inspection tools) and live in process memory. File secrets are written to private temporary files readable by your user while the child runs. A compromised account or root can read either.
+
+- **Temporary-file shredding is best effort.** EnvSeal overwrites temporary files with zeros before deleting them, but copy-on-write filesystems, SSDs, and journaling layers may retain old blocks. If EnvSeal is killed with `SIGKILL`, crashes, or loses power, cleanup does not run and temporary files or directories can remain until removed manually.
 
 - **Token expiry is enforced by the CLI, not by cryptography.**
   The `--exp` flag is checked at runtime by EnvSeal itself. Because everything is offline, there's no server refusing an expired token — a sufficiently determined attacker with the raw token payload could bypass the clock check. If a CI runner is ever compromised, don't wait for the token to expire: rotate the vault and the underlying secrets immediately.

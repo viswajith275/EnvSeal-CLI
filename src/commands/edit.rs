@@ -2,8 +2,8 @@ use crate::utils::format_env_value;
 use crate::utils::parse_env_lines;
 use crate::utils::{
     crypto, install_interrupt_handler, read_string_limited, stdio_is_terminal, strip_envseal_env,
-    unlock, vault::Entry, vault::Vault, vault::BASE_TAG, vault::LOCAL_GROUP_NAME,
-    vault::MAX_VAULT_SIZE, wait_for_child, ShredOnDropDir, WaitMode,
+    unlock, vault::validate_text_value, vault::Entry, vault::Vault, vault::BASE_TAG,
+    vault::LOCAL_GROUP_NAME, vault::MAX_VAULT_SIZE, wait_for_child, ShredOnDropDir, WaitMode,
 };
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashSet};
@@ -152,6 +152,12 @@ pub fn cmd_edit(
     editor.args(&parts[1..]).arg(&temp_path);
     let interactive = stdio_is_terminal();
     #[cfg(unix)]
+    let group_baseline = if interactive {
+        crate::utils::session::snapshot_process_group()
+    } else {
+        None
+    };
+    #[cfg(unix)]
     if !interactive {
         use std::os::unix::process::CommandExt;
         editor.process_group(0);
@@ -165,7 +171,12 @@ pub fn cmd_edit(
     } else {
         WaitMode::EphemeralGroup
     };
-    let status = wait_for_child(&mut child, mode).with_context(|| {
+    let status = wait_for_child(&mut child, mode);
+    #[cfg(unix)]
+    if let Some(baseline) = group_baseline.as_ref() {
+        crate::utils::session::kill_new_process_group_members(baseline);
+    }
+    let status = status.with_context(|| {
         format!("Failed to run editor '{editor_name}'. Set EDITOR or install it.")
     })?;
 
@@ -201,7 +212,8 @@ pub fn cmd_edit(
     let new_map: BTreeMap<String, Zeroizing<String>> = parsed.into_iter().collect();
     let new_keys: HashSet<&str> = new_map.keys().map(String::as_str).collect();
 
-    for key in new_map.keys() {
+    for (key, val) in &new_map {
+        validate_text_value(val)?;
         if let Some((_, _)) = file_secrets.iter().find(|(f_key, _)| f_key == key) {
             anyhow::bail!(
                 "Collision: '{key}' matches an existing file secret identifier.\n\

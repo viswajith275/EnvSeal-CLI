@@ -82,26 +82,26 @@ pub fn cmd_run(
                     builder.suffix(&suffix);
                 }
 
-                let mut temp = builder
+                let temp = builder
                     .tempfile()
                     .context("Failed to allocate secure temporary file for secret")?;
+                let mut temp = ShredOnDrop(temp);
 
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let mode = file_mode.unwrap_or(0o600);
-                    let _ = std::fs::set_permissions(
-                        temp.path(),
-                        std::fs::Permissions::from_mode(mode),
-                    );
+                    std::fs::set_permissions(temp.0.path(), std::fs::Permissions::from_mode(mode))
+                        .context("Failed to set permissions on temporary secret file")?;
                 }
 
-                temp.write_all(&bytes)
+                temp.0
+                    .write_all(&bytes)
                     .context("Failed to write decrypted file content to temporary secret file")?;
-                temp.flush()?;
+                temp.0.flush()?;
 
-                child.env(env_name, temp.path());
-                active_temp_files.push(ShredOnDrop(temp));
+                child.env(env_name, temp.0.path());
+                active_temp_files.push(temp);
             }
         }
     }

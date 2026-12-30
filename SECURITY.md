@@ -6,8 +6,8 @@ Only the latest release of EnvSeal is actively supported with security fixes.
 
 | Version | Supported |
 | ------- | --------- |
-| 6.1.x   | ✅        |
-| < 6.1   | ❌        |
+| 6.3.x   | ✅        |
+| < 6.3   | ❌        |
 
 ## Reporting a vulnerability
 
@@ -63,6 +63,21 @@ requires an audit before adoption, EnvSeal is not ready for you yet.
   [README](README.md) section "The deal" for the full explanation.
 - **Losing your own identity key.** There is no recovery mechanism.
   Back up your key outside the repo.
+- **Other processes running as your user.** Text secrets are passed to child
+  processes in their environment (readable via `/proc/<pid>/environ` on Linux
+  and process inspection tools) and exist in process memory. File secrets are
+  written to private temporary files readable by your user while the child
+  runs. Root or a compromised account can read either.
+- **Best-effort temporary file cleanup.** EnvSeal overwrites temporary secret
+  files with zeros before deleting them, but copy-on-write filesystems, SSDs,
+  and journaling layers may retain old blocks. If EnvSeal is killed with
+  `SIGKILL`, crashes, or loses power, cleanup does not run and temporary files
+  or directories can remain until removed manually.
+- **Processes that escape supervision.** Non-terminal `run` waits for the
+  command's process group on Linux and macOS, and interactive `edit` cleans up
+  helpers that remain in the same foreground process group. Descendants that
+  create a new session (`setsid`/daemonize) or move to another process group
+  are outside that supervision and may outlive EnvSeal.
 
 ### Cryptographic primitives
 
