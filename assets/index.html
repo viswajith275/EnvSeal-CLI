@@ -1690,7 +1690,7 @@ table.compare tbody tr td {
       </svg>
     </span>
     EnvSeal
-    <span class="brand-ver">v6.3.0</span>
+    <span class="brand-ver">v6.3.1</span>
   </a>
   <nav class="top-links">
     <a class="top-link" href="#workflow">Workflow</a>
@@ -1718,10 +1718,15 @@ table.compare tbody tr td {
     <strong style="color:var(--t1); font-weight:500;">No cloud. No accounts. No shared master password.</strong>
   </p>
 
-  <div class="hero-install reveal d3">
+  <div class="hero-install reveal d3" id="install">
     <button class="install-chip" data-copy="curl -sSfL https://raw.githubusercontent.com/viswajith275/EnvSeal-CLI/master/scripts/install.sh | bash">
       <span class="chip-prompt">$</span>
       <span>curl -sSfL …/install.sh | bash</span>
+      <span class="chip-copy">copy</span>
+    </button>
+    <button class="install-chip" data-copy="winget install --id viswajith275.envseal -e">
+      <span class="chip-prompt">PS&gt;</span>
+      <span>winget install --id viswajith275.envseal -e</span>
       <span class="chip-copy">copy</span>
     </button>
     <a class="hero-secondary" href="https://github.com/viswajith275/EnvSeal-CLI" target="_blank" rel="noopener">
@@ -1922,7 +1927,7 @@ table.compare tbody tr td {
     <div class="feature">
       <span class="feature-num">04</span>
       <div class="feature-title">Ephemeral runtime</div>
-      <div class="feature-desc">Text secrets are injected into the child process environment and disappear on exit. Sealed files decrypt to a private temp path that is overwritten and deleted when the process ends. No plaintext file is left behind.</div>
+      <div class="feature-desc">Text secrets stay in the child process environment. Private temp files are overwritten and deleted during cleanup. Noninteractive Linux and macOS runs wait for managed child groups; detached descendants, crashes, or <code>SIGKILL</code> can prevent cleanup. <code>ENVSEAL_SESSION_LOG=1</code> logs lifecycle events without secret values or temp paths.</div>
     </div>
     <div class="feature">
       <span class="feature-num">05</span>
@@ -1937,7 +1942,7 @@ table.compare tbody tr td {
     <div class="feature">
       <span class="feature-num">07</span>
       <div class="feature-title">Interactive editor</div>
-      <div class="feature-desc"><code>envseal edit</code> opens the vault in your <code>$EDITOR</code>, writes only the diff back, and zeroes the temporary plaintext on exit. Bulk edits without dozens of <code>set</code> calls.</div>
+      <div class="feature-desc"><code>envseal edit</code> opens the vault in your <code>$EDITOR</code> and writes only the diff back. The temporary directory, including nested editor backups, is overwritten and removed on normal exit; detached helpers may survive, and a crash or <code>SIGKILL</code> can prevent cleanup.</div>
     </div>
     <div class="feature">
       <span class="feature-num">08</span>
@@ -1953,9 +1958,9 @@ table.compare tbody tr td {
       <span class="feature-num">10</span>
       <div class="feature-title">Files, not just strings</div>
       <div class="feature-desc">
-        TLS certificates, service-account JSON, <code>.p12</code> keystores, SSH keys, and kubeconfigs are sealed in the same vault.
-        <code>envseal run</code> decrypts each one to a private temp file, points an env var at it, and overwrites and deletes it when the process exits.
-        <code>envseal get KEY -o PATH</code> writes it back out — new files get <code>0600</code> (or <code>0700</code> if executable) — when a tool insists on a fixed path.
+        Seal files up to 10 MB: TLS certificates, service-account JSON, <code>.p12</code> keystores, SSH keys, and kubeconfigs.
+        <code>envseal run</code> injects a private temp path and overwrites/deletes it during cleanup.
+        <code>envseal get KEY -o PATH</code> writes it back out — on Unix, new files get <code>0600</code> (or <code>0700</code> if executable), while existing files keep their mode.
         No shared drive. No wiki attachment. No stale copy with production access.
       </div>
     </div>
@@ -2165,6 +2170,52 @@ table.compare tbody tr td {
         </div>
       </div>
     </div>
+
+    <div class="caveat reveal" role="button" tabindex="0" aria-expanded="false" aria-controls="caveat-5-body">
+      <div class="caveat-head">
+        <div class="caveat-num">05</div>
+        <div class="caveat-title">Secrets are readable while a command runs.</div>
+        <div class="caveat-indicator">+</div>
+      </div>
+      <div id="caveat-5-body" class="caveat-body">
+        <div class="caveat-body-inner">
+          Text secrets live in the child process environment and memory. On Linux, same-user processes
+          may inspect environment values through <code>/proc/&lt;pid&gt;/environ</code>. File secrets are
+          readable by your account at their private temp paths while the child runs. A compromised
+          account or root can read either.
+        </div>
+      </div>
+    </div>
+
+    <div class="caveat reveal" role="button" tabindex="0" aria-expanded="false" aria-controls="caveat-6-body">
+      <div class="caveat-head">
+        <div class="caveat-num">06</div>
+        <div class="caveat-title">Temporary-file shredding is best effort.</div>
+        <div class="caveat-indicator">+</div>
+      </div>
+      <div id="caveat-6-body" class="caveat-body">
+        <div class="caveat-body-inner">
+          EnvSeal overwrites temp files with zeros before deleting them, but SSDs, copy-on-write
+          filesystems, and journaling can retain old blocks. A crash, power loss, or <code>SIGKILL</code>
+          can stop cleanup, leaving temporary files or directories for manual removal.
+        </div>
+      </div>
+    </div>
+
+    <div class="caveat reveal" role="button" tabindex="0" aria-expanded="false" aria-controls="caveat-7-body">
+      <div class="caveat-head">
+        <div class="caveat-num">07</div>
+        <div class="caveat-title">EnvSeal has not had an independent security audit.</div>
+        <div class="caveat-indicator">+</div>
+      </div>
+      <div id="caveat-7-body" class="caveat-body">
+        <div class="caveat-body-inner">
+          Review the threat model, cryptographic primitives, and known limitations in the
+          <a href="https://github.com/viswajith275/EnvSeal-CLI/blob/master/SECURITY.md" target="_blank" rel="noopener">security notes</a>.
+          Report vulnerabilities through a private GitHub security advisory.
+        </div>
+      </div>
+    </div>
   </div>
 
   <div class="fit">
@@ -2246,12 +2297,12 @@ table.compare tbody tr td {
 
       <div class="cmd-item">
         <div class="cmd-item-cmd"><span class="bin">envseal</span> load <span class="opt">[-g GROUP] [-t TAG] [--token TOK] [--override K1,K2 | --with-global] [KEYS...]</span></div>
-        <div class="cmd-item-desc">Print shell export statements for <code>eval</code>. Prefer <code>run</code>.</div>
+        <div class="cmd-item-desc">Print shell exports for <code>eval</code>. Values stay in your shell until unset or it closes; prefer <code>run</code>. File secrets are skipped.</div>
       </div>
 
       <div class="cmd-item">
-        <div class="cmd-item-cmd"><span class="bin">envseal</span> list <span class="opt">[-g GROUP] [-t TAG]</span> <span class="alias">(alias: ls)</span></div>
-        <div class="cmd-item-desc">List key names without revealing values.</div>
+        <div class="cmd-item-cmd"><span class="bin">envseal</span> list <span class="opt">[-g GROUP] [-t TAG] [--groups | --tags]</span> <span class="alias">(alias: ls)</span></div>
+        <div class="cmd-item-desc">List key names, groups, or tags without revealing values.</div>
       </div>
 
       <div class="cmd-item">
@@ -2283,7 +2334,7 @@ table.compare tbody tr td {
 
       <div class="cmd-item">
         <div class="cmd-item-cmd"><span class="bin">envseal</span> get KEY <span class="opt">-o PATH</span></div>
-        <div class="cmd-item-desc">Write a sealed file back to disk. New files get <code>0600</code> (or <code>0700</code> if executable); overwriting keeps the existing file's mode. Pipe stdout for raw bytes.</div>
+        <div class="cmd-item-desc">Write a sealed file back to disk. On Unix, new files get <code>0600</code> (or <code>0700</code> if executable); overwriting keeps the existing file's mode. Pipe stdout for raw bytes.</div>
       </div>
 
       <h3 style="margin-top: 48px;">Global vault override</h3>
@@ -2345,12 +2396,12 @@ table.compare tbody tr td {
 
       <div class="cmd-item">
         <div class="cmd-item-cmd"><span class="bin">envseal</span> import <span class="opt">[-t TAG]</span> PATH</div>
-        <div class="cmd-item-desc">Import variables from an existing <code>.env</code> file. Original left in place.</div>
+        <div class="cmd-item-desc">Import variables from an existing <code>.env</code> file. The original stays in place; remove the plaintext copy when you're done.</div>
       </div>
 
       <div class="cmd-item">
         <div class="cmd-item-cmd"><span class="bin">envseal</span> export <span class="opt">[-t TAG] [-o PATH] [--override K1,K2 | --with-global]</span> [KEYS...]</div>
-        <div class="cmd-item-desc">Decrypt to a <code>.env</code> file with strict <code>0600</code> permissions.</div>
+        <div class="cmd-item-desc">Decrypt text secrets to a <code>.env</code> file with strict <code>0600</code> permissions. File secrets are skipped with a warning.</div>
       </div>
 
       <h3 style="margin-top: 48px;">Global flags</h3>
@@ -2390,9 +2441,7 @@ table.compare tbody tr td {
     <a class="btn primary" href="https://github.com/viswajith275/EnvSeal-CLI" target="_blank" rel="noopener">
       ★ View on GitHub
     </a>
-    <button class="btn" data-copy="curl -sSfL https://raw.githubusercontent.com/viswajith275/EnvSeal-CLI/master/scripts/install.sh | bash">
-      Install now
-    </button>
+    <a class="btn" href="#install">Choose an install method</a>
   </div>
 
   <div class="faq-wrap">
@@ -2525,12 +2574,13 @@ table.compare tbody tr td {
         EnvSeal CLI
       </a>
       <span class="footer-meta">
-        v6.3.0 <span class="dot">·</span> MIT <span class="dot">·</span> Rust <span class="dot">·</span> Offline by design
+        v6.3.1 <span class="dot">·</span> MIT <span class="dot">·</span> Rust <span class="dot">·</span> Offline by design
       </span>
     </div>
     <div class="footer-links">
       <a href="https://github.com/viswajith275/EnvSeal-CLI" target="_blank" rel="noopener">GitHub</a>
       <a href="https://github.com/viswajith275/EnvSeal-CLI#readme" target="_blank" rel="noopener">Docs</a>
+      <a href="https://github.com/viswajith275/EnvSeal-CLI/blob/master/SECURITY.md" target="_blank" rel="noopener">Security</a>
       <a href="https://github.com/viswajith275/EnvSeal-CLI/issues" target="_blank" rel="noopener">Issues</a>
     </div>
   </div>
